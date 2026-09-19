@@ -670,7 +670,9 @@ func feishuSendMediaLabelled(profile models.Feishu, clip feishuClip, caption str
 		feishuBlankParagraph(),
 		{{Tag: "media", FileKey: clip.fileKey, ImageKey: clip.coverKey}},
 	}
-	if err := feishuSendPost(profile, strings.TrimPrefix(caption, "▍"), paragraphs); err != nil {
+	// No post title: the client renders it above the content, which would repeat the
+	// caption line sitting right underneath it
+	if err := feishuSendPost(profile, "", paragraphs); err != nil {
 		log.Warn().
 			Str("camera", clip.camera).
 			Err(err).

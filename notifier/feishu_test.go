@@ -146,6 +146,25 @@ func TestFeishuBuildPostPayload(t *testing.T) {
 	}
 }
 
+func TestFeishuBuildPostPayloadOmitsEmptyTitle(t *testing.T) {
+	// A captioned video message carries no post title: the client renders the title
+	// above the content, so the caption line underneath would appear twice
+	payload, err := feishuBuildPostPayload("oc_test", "", [][]feishuPostNode{
+		{{Tag: "text", Text: "▍caption"}},
+	})
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	var message feishuMessageRequest
+	if err := json.Unmarshal(payload, &message); err != nil {
+		t.Fatalf("Unable to parse payload: %v", err)
+	}
+	if strings.Contains(message.Content, `"title"`) {
+		t.Errorf("Expected no title in the content, Got: %v", message.Content)
+	}
+}
+
 func TestFeishuTextParagraphs(t *testing.T) {
 	paragraphs := feishuTextParagraphs("Line one\n\nLine two\r\nLine three\n   \n")
 	expected := 3
