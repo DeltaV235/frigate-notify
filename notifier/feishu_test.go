@@ -9,6 +9,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1081,20 +1082,95 @@ func TestFeishuMergeWindowFollowsProfiles(t *testing.T) {
 	}
 }
 
-func TestFeishuExtraCamerasSkipAlertingCameras(t *testing.T) {
-	profile := models.Feishu{ExtraCameras: []string{"cam_b", "cam_a", ""}}
+func TestFeishuExtraCamerasFollowTheAlertingCamera(t *testing.T) {
+	profile := models.Feishu{ExtraCameras: map[string][]string{
+		"cam_a": {"cam_b", "cam_c", ""},
+		"cam_x": {"cam_b"},
+	}}
 	members := []models.Review{
-		testReview("review-1", "cam_a", nil, 100, 130),
-		testReview("review-2", "cam_c", nil, 100, 130),
+		testReview("extra-1", "cam_a", nil, 100, 130),
+		testReview("extra-2", "cam_c", nil, 100, 130),
 	}
 
-	// A camera whose own recording is already in the message is never attached twice
+	// Only cam_a's angles apply, and cam_c is already part of the message
 	cameras := feishuExtraCameras(profile, members)
 	if len(cameras) != 1 || cameras[0] != "cam_b" {
 		t.Errorf("Expected only cam_b to be attached, Got: %v", cameras)
 	}
+
+	// A camera with no configured angles pulls in nothing of its own
+	lonely := []models.Review{testReview("extra-3", "cam_z", nil, 100, 130)}
+	if cameras := feishuExtraCameras(profile, lonely); len(cameras) != 0 {
+		t.Errorf("Expected no angles for an unconfigured camera, Got: %v", cameras)
+	}
 	if cameras := feishuExtraCameras(models.Feishu{}, members); len(cameras) != 0 {
-		t.Errorf("Expected no extra cameras when none are configured, Got: %v", cameras)
+		t.Errorf("Expected no angles when none are configured, Got: %v", cameras)
+	}
+}
+
+func TestFeishuExtraCamerasMergedMembersUnion(t *testing.T) {
+	profile := models.Feishu{ExtraCameras: map[string][]string{
+		"cam_a": {"cam_x", "cam_y"},
+		"cam_b": {"cam_y", "cam_z"},
+	}}
+	members := []models.Review{
+		testReview("union-1", "cam_a", nil, 100, 130),
+		testReview("union-2", "cam_b", nil, 100, 130),
+	}
+
+	// A merged notification carries the angles of every camera in it, without repeats
+	cameras := feishuExtraCameras(profile, members)
+	if len(cameras) != 3 {
+		t.Fatalf("Expected 3 angle(s), Got: %v", cameras)
+	}
+	for _, want := range []string{"cam_x", "cam_y", "cam_z"} {
+		if !slices.Contains(cameras, want) {
+			t.Errorf("Expected %v to be attached, Got: %v", want, cameras)
+		}
+	}
+}
+
+func TestFeishuClipCaption(t *testing.T) {
+	clip := feishuClip{camera: "cam_xiaomi_se"}
+	description := feishuDescription{Title: "男子取走泡沫箱"}
+
+	// A merged notification names the camera as well, or the segments cannot be told apart
+	if got := feishuClipCaption(clip, description, 2, 5, true); got != "▍男子取走泡沫箱 · Cam Xiaomi Se（2/5）" {
+		t.Errorf("Expected the title and camera, Got: %v", got)
+	}
+	// One camera keeps just the description of the event
+	if got := feishuClipCaption(clip, description, 2, 3, false); got != "▍男子取走泡沫箱（2/3）" {
+		t.Errorf("Expected the title alone, Got: %v", got)
+	}
+	// Without a GenAI title the camera is all there is to show
+	if got := feishuClipCaption(clip, feishuDescription{}, 3, 3, false); got != "▍Cam Xiaomi Se（3/3）" {
+		t.Errorf("Expected the camera as a fallback, Got: %v", got)
+	}
+}
+
+func TestFeishuCameraNamePrefersFriendlyName(t *testing.T) {
+	// Seed the cache, so resolving a name does not reach out to Frigate
+	feishuNameMu.Lock()
+	feishuZoneNames = map[string]string{}
+	feishuCameraNames = map[string]string{"cam_hikvision_04": "车库"}
+	feishuNamesLoaded = time.Now()
+	feishuNameMu.Unlock()
+	defer func() {
+		feishuNameMu.Lock()
+		feishuZoneNames, feishuCameraNames = nil, nil
+		feishuNamesLoaded = time.Time{}
+		feishuNameMu.Unlock()
+	}()
+
+	if got := feishuCameraName("cam_hikvision_04"); got != "车库" {
+		t.Errorf("Expected the Frigate friendly name, Got: %v", got)
+	}
+	// A camera without one falls back to its internal name, tidied up
+	if got := feishuCameraName("cam_unknown"); got != "Cam Unknown" {
+		t.Errorf("Expected a tidied internal name, Got: %v", got)
+	}
+	if got := feishuCameraName(""); got != "" {
+		t.Errorf("Expected an empty name, Got: %v", got)
 	}
 }
 

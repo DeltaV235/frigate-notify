@@ -549,6 +549,7 @@ alerts:
     - Optional display names for object labels, so notifications can read "person" as "人"
     - Keyed by the Frigate label; labels without an entry are shown as-is
     - Zone names do **not** need configuring - they are read from your Frigate config automatically
+    - Camera names do **not** need configuring either - the camera's `friendly_name` from your Frigate config is used wherever a notification names it, falling back to the internal name
 - **gif_repeats** (Optional - Default: `1`)
     - Env: `FN_ALERTS__FEISHU__GIF_REPEATS`
     - Times to repeat the review preview's frames inside the uploaded GIF
@@ -564,10 +565,27 @@ alerts:
     - Requires MQTT event collection, since Frigate only reports reviews as ended over MQTT
 - **extra_cameras** (Optional)
     - Env: `FN_ALERTS__FEISHU__EXTRA_CAMERAS`
-    - Other cameras whose recording is attached to review videos, covering the same period as the review
+    - Other camera angles whose recording is attached to a review, covering the same period as the review
+    - Keyed by the camera which alerted, so an alert only carries the angles listed for it - a camera does not pick up every extra angle configured for the profile
     - These cameras do **not** need to alert on their own - this is how another angle of the same event gets attached
     - Cameras which alerted themselves are skipped, so one recording is never attached twice
+    - A merged notification carries the angles of every camera in it
     - Only applies when `send_clip` is enabled
+
+    ```yaml
+    extra_cameras:
+      cam_hikvision_04:
+        - cam_xiaomi_se
+      cam_xiaomi_se:
+        - cam_hikvision_04
+    ```
+
+- **max_clips** (Optional - Default: `15`)
+    - Env: `FN_ALERTS__FEISHU__MAX_CLIPS`
+    - Maximum number of video segments sent for one review
+    - A recording over Feishu's 30 MB file limit is split into segments, and both `extra_cameras` and merging multiply how many there are, so the total is capped
+    - Segments are taken in order - the alerting cameras first, then the extra angles - so anything dropped is whatever lies past the cap
+    - Every segment is sent as its own message, so a high value means a lot of messages
 - **ignoressl** (Optional - Default: `false`)
     - Env: `FN_ALERTS__FEISHU__IGNORESSL`
     - Set to `true` to allow self-signed certificates

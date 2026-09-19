@@ -525,6 +525,16 @@ func TestValidateFeishu(t *testing.T) {
 		t.Errorf("Expected: 20, Got: %v", config.Alerts.Feishu[0].GenAITimeout)
 	}
 
+	// Check default merge window value was applied
+	if config.Alerts.Feishu[0].MergeWindow != 15 {
+		t.Errorf("Expected: 15, Got: %v", config.Alerts.Feishu[0].MergeWindow)
+	}
+
+	// Check default clip limit value was applied
+	if config.Alerts.Feishu[0].MaxClips != 15 {
+		t.Errorf("Expected: 15, Got: %v", config.Alerts.Feishu[0].MaxClips)
+	}
+
 	// Test missing app ID
 	config.Alerts.Feishu[0].AppID = ""
 	result = config.validateFeishu(0)
@@ -569,6 +579,51 @@ func TestValidateFeishu(t *testing.T) {
 	config.validateFeishu(0)
 	if config.Alerts.Feishu[0].GenAITimeout != 0 {
 		t.Errorf("Expected: 0, Got: %v", config.Alerts.Feishu[0].GenAITimeout)
+	}
+}
+
+func TestValidateFeishuMergeSettings(t *testing.T) {
+	config := Config{Alerts: models.Alerts{}}
+	config.Alerts.Feishu = make([]models.Feishu, 1)
+	config.Alerts.Feishu[0].AppID = "cli_abcd"
+	config.Alerts.Feishu[0].AppSecret = "abcd"
+	config.Alerts.Feishu[0].ChatID = "oc_abcd"
+
+	// Blank & repeated extra cameras are dropped, and a camera is never its own angle
+	config.Alerts.Feishu[0].ExtraCameras = map[string][]string{
+		" cam_a ": {"cam_b", "cam_b", "", "cam_a"},
+		"":        {"cam_c"},
+	}
+	if result := config.validateFeishu(0); len(result) != 0 {
+		t.Fatalf("Expected: 0 error(s), Got: %v", result)
+	}
+	cameras := config.Alerts.Feishu[0].ExtraCameras
+	if len(cameras) != 1 {
+		t.Fatalf("Expected 1 configured camera, Got: %v", cameras)
+	}
+	if list := cameras["cam_a"]; len(list) != 1 || list[0] != "cam_b" {
+		t.Errorf("Expected only cam_b to remain, Got: %v", list)
+	}
+
+	// A negative window disables merging, and must survive validation untouched
+	config.Alerts.Feishu[0].MergeWindow = -1
+	config.validateFeishu(0)
+	if config.Alerts.Feishu[0].MergeWindow != -1 {
+		t.Errorf("Expected a negative merge window to be kept, Got: %v", config.Alerts.Feishu[0].MergeWindow)
+	}
+
+	// An over-long window is capped, so a notification cannot be held indefinitely
+	config.Alerts.Feishu[0].MergeWindow = 600
+	config.validateFeishu(0)
+	if config.Alerts.Feishu[0].MergeWindow != 60 {
+		t.Errorf("Expected the merge window to be capped at 60, Got: %v", config.Alerts.Feishu[0].MergeWindow)
+	}
+
+	// A clip limit below 1 falls back to the default
+	config.Alerts.Feishu[0].MaxClips = 0
+	config.validateFeishu(0)
+	if config.Alerts.Feishu[0].MaxClips != 15 {
+		t.Errorf("Expected: 15, Got: %v", config.Alerts.Feishu[0].MaxClips)
 	}
 }
 

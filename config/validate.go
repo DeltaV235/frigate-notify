@@ -669,18 +669,33 @@ func (c *Config) validateFeishu(id int) []string {
 
 	// Drop blank & repeated entries, so a camera is never requested twice
 	if cameras := c.Alerts.Feishu[id].ExtraCameras; len(cameras) > 0 {
-		cleaned := make([]string, 0, len(cameras))
-		for _, camera := range cameras {
-			camera = strings.TrimSpace(camera)
-			if camera == "" || slices.Contains(cleaned, camera) {
+		cleaned := make(map[string][]string, len(cameras))
+		for trigger, extras := range cameras {
+			trigger = strings.TrimSpace(trigger)
+			if trigger == "" {
 				continue
 			}
-			cleaned = append(cleaned, camera)
+			var list []string
+			for _, camera := range extras {
+				camera = strings.TrimSpace(camera)
+				// A camera is never an extra angle of itself
+				if camera == "" || camera == trigger || slices.Contains(list, camera) {
+					continue
+				}
+				list = append(list, camera)
+			}
+			if len(list) > 0 {
+				cleaned[trigger] = list
+			}
 		}
 		c.Alerts.Feishu[id].ExtraCameras = cleaned
 		if len(cleaned) > 0 && !c.Alerts.Feishu[id].SendClip {
 			log.Warn().Msgf("Feishu 'extra_cameras' has no effect unless 'send_clip' is enabled. Profile ID %v", id)
 		}
+	}
+
+	if c.Alerts.Feishu[id].MaxClips < 1 {
+		c.Alerts.Feishu[id].MaxClips = 15
 	}
 
 	// Warn if nothing would ever be sent

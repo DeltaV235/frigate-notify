@@ -355,7 +355,9 @@ func renderMessage(sourceTemplate string, event models.Event, mtype string, prov
 	// Render template
 	var tmpl *template.Template
 	var err error
-	if sourceTemplate == "markdown" || sourceTemplate == "plaintext" || sourceTemplate == "html" || sourceTemplate == "json" || sourceTemplate == "feishu" {
+	// Only templates which actually ship may be named here - template.Must panics on a
+	// name without a matching file. `json` was removed with templates/json.template.
+	if sourceTemplate == "markdown" || sourceTemplate == "plaintext" || sourceTemplate == "html" || sourceTemplate == "feishu" {
 		tmpl = template.Must(template.ParseFS(TemplateFiles, "templates/"+sourceTemplate+".template"))
 	} else {
 		tmpl, err = template.New("custom").Funcs(template.FuncMap{"env": includeenv}).Parse(sourceTemplate)

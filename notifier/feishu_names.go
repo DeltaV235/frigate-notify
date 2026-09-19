@@ -18,14 +18,15 @@ const feishuNameCacheTTL = 10 * time.Minute
 var (
 	feishuNameMu      sync.Mutex
 	feishuZoneNames   map[string]string
+	feishuCameraNames map[string]string
 	feishuNamesLoaded time.Time
 )
 
-// feishuEnrichEvent fills the display-friendly label & zone names the Feishu
-// templates render, so notifications read as "检测到 人，区域：车库道路"
-// instead of "person / zone_a0874d40".
+// feishuEnrichEvent fills the display-friendly names the Feishu messages render, so
+// notifications read as "车库道路 · 检测到 人" instead of "cam_hikvision_04 / person".
 func feishuEnrichEvent(event models.Event, profile models.Feishu) models.Event {
 	event = feishuEnrichLabels(event, profile)
+	event.Extra.CameraName = feishuCameraName(event.Camera)
 	zoneNames := feishuFriendlyZoneNames(event.Camera, event.Zones)
 	event.Extra.FriendlyZoneList = strings.Join(dedupeStrings(zoneNames), "、")
 	return event
@@ -37,10 +38,12 @@ func feishuEnrichEvent(event models.Event, profile models.Feishu) models.Event {
 // be looked up as one.
 func feishuEnrichReviewEvent(event models.Event, profile models.Feishu, reviews []models.Review) models.Event {
 	event = feishuEnrichLabels(event, profile)
-	var zoneNames []string
+	var cameras, zoneNames []string
 	for _, review := range reviews {
+		cameras = append(cameras, feishuCameraName(review.Camera))
 		zoneNames = append(zoneNames, feishuFriendlyZoneNames(review.Camera, review.Data.Zones)...)
 	}
+	event.Extra.CameraName = strings.Join(dedupeStrings(cameras), " / ")
 	event.Extra.FriendlyZoneList = strings.Join(dedupeStrings(zoneNames), "、")
 	return event
 }
@@ -81,7 +84,8 @@ func feishuFriendlyZoneNames(camera string, zoneIDs []string) []string {
 	if len(zoneIDs) == 0 {
 		return nil
 	}
-	names := loadFrigateZoneNames()
+	loadFrigateNames()
+	names := feishuCachedZoneNames()
 	output := make([]string, 0, len(zoneIDs))
 	for _, zoneID := range zoneIDs {
 		if name := names[camera+"|"+zoneID]; name != "" {
@@ -104,7 +108,7 @@ func feishuZoneKeys(camera string, zoneIDs []string) []string {
 	if len(zoneIDs) == 0 {
 		return nil
 	}
-	loadFrigateZoneNames()
+	loadFrigateNames()
 	return feishuZoneKeysCached(camera, zoneIDs)
 }
 
@@ -133,13 +137,15 @@ func feishuCachedZoneNames() map[string]string {
 	return feishuZoneNames
 }
 
-// loadFrigateZoneNames reads zone friendly names out of the Frigate config,
-// caching them so every notification does not trigger another request
-func loadFrigateZoneNames() map[string]string {
+// loadFrigateNames reads the camera & zone display names out of the Frigate config,
+// caching them so every notification does not trigger another request.
+// A failure leaves the previous names in place and does not reset the clock, so a
+// transient error neither wipes out names already resolved nor stops the next attempt.
+func loadFrigateNames() {
 	feishuNameMu.Lock()
 	defer feishuNameMu.Unlock()
 	if feishuZoneNames != nil && time.Since(feishuNamesLoaded) < feishuNameCacheTTL {
-		return feishuZoneNames
+		return
 	}
 
 	url := config.ConfigData.Frigate.Server + "/api/config"
@@ -147,13 +153,14 @@ func loadFrigateZoneNames() map[string]string {
 	if err != nil {
 		log.Warn().
 			Err(err).
-			Msg("Unable to read zone names from Frigate, using zone IDs")
-		return keepZoneNames()
+			Msg("Unable to read display names from Frigate, using camera & zone IDs")
+		return
 	}
 
 	var frigateConfig struct {
 		Cameras map[string]struct {
-			Zones map[string]struct {
+			FriendlyName string `json:"friendly_name"`
+			Zones        map[string]struct {
 				FriendlyName string `json:"friendly_name"`
 			} `json:"zones"`
 		} `json:"cameras"`
@@ -161,33 +168,37 @@ func loadFrigateZoneNames() map[string]string {
 	if err := json.Unmarshal(response, &frigateConfig); err != nil {
 		log.Warn().
 			Err(err).
-			Msg("Unable to parse zone names from Frigate, using zone IDs")
-		return keepZoneNames()
+			Msg("Unable to parse display names from Frigate, using camera & zone IDs")
+		return
 	}
 
-	names := make(map[string]string)
+	zones := make(map[string]string)
+	cameras := make(map[string]string)
 	for camera, cameraConfig := range frigateConfig.Cameras {
+		if friendly := strings.TrimSpace(cameraConfig.FriendlyName); friendly != "" {
+			cameras[camera] = friendly
+		}
 		for zoneID, zone := range cameraConfig.Zones {
 			if friendly := strings.TrimSpace(zone.FriendlyName); friendly != "" {
-				names[camera+"|"+zoneID] = friendly
+				zones[camera+"|"+zoneID] = friendly
 			}
 		}
 	}
-	feishuZoneNames = names
+	feishuZoneNames = zones
+	feishuCameraNames = cameras
 	feishuNamesLoaded = time.Now()
 	log.Debug().
-		Int("zones", len(names)).
-		Msg("Loaded zone friendly names from Frigate")
-	return names
+		Int("zones", len(zones)).
+		Int("cameras", len(cameras)).
+		Msg("Loaded camera & zone display names from Frigate")
 }
 
-// keepZoneNames returns the cached names, so a transient Frigate error does not
-// wipe out names we already resolved
-func keepZoneNames() map[string]string {
-	if feishuZoneNames != nil {
-		return feishuZoneNames
-	}
-	return map[string]string{}
+// feishuCachedCameraNames returns the camera names already loaded, without going to
+// Frigate. The map is replaced wholesale rather than edited.
+func feishuCachedCameraNames() map[string]string {
+	feishuNameMu.Lock()
+	defer feishuNameMu.Unlock()
+	return feishuCameraNames
 }
 
 // splitList splits a comma separated list built by setExtras

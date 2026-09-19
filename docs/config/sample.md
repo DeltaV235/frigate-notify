@@ -110,7 +110,8 @@ alerts:
     label_names:
     gif_repeats:
     merge_window:
-    extra_cameras:
+    extra_cameras: {}
+    max_clips:
     ignoressl:
     template:
 

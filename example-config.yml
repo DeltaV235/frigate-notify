@@ -215,11 +215,17 @@ alerts:
     # Reviews are treated as the same event when they overlap in time & share a zone name
     # Set to a negative value to disable merging
     merge_window:
-    # Other cameras whose recording is attached to review videos, covering the same period
+    # Other camera angles whose recording is attached to a review, covering the same period
+    # Keyed by the camera which alerted, so an alert only carries the angles listed for it
     # These cameras do not need to alert on their own
     extra_cameras:
       # Example:
-      # - test_cam_02
+      # test_cam_01:
+      #   - test_cam_02
+    # Maximum number of video segments sent for one review (Default: 15)
+    # A recording over Feishu's 30 MB limit is split into segments, and merged cameras
+    # multiply them, so the total sent is capped
+    max_clips:
     # Set to true to allow self-signed certificates
     ignoressl:
     # Custom notification template, if desired

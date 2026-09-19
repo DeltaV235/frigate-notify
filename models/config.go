@@ -185,9 +185,14 @@ type Feishu struct {
 	// Review end is only reported over MQTT, so this has no effect on Web API polling.
 	MergeWindow int `koanf:"merge_window" json:"merge_window,omitempty" doc:"Seconds to wait for overlapping reviews from other cameras to end, so they can be merged into one notification (Set to a negative value to disable merging)" default:"15"`
 	// Cameras listed here are not required to alert on their own - their recording of the
-	// same period is attached to every review, giving other angles of the same event.
-	ExtraCameras []string `koanf:"extra_cameras" json:"extra_cameras,omitempty" doc:"Other cameras whose recording is attached to review videos, covering the same time window"`
-	Insecure     bool     `koanf:"ignoressl" json:"ignoressl,omitempty" enum:"true,false" doc:"Ignore TLS/SSL errors" default:"false"`
+	// same period is attached to the review, giving other angles of the same event.
+	// Keyed by the camera which alerted, so an alert only carries the angles belonging to
+	// it, rather than every extra camera on every alert.
+	ExtraCameras map[string][]string `koanf:"extra_cameras" json:"extra_cameras,omitempty" doc:"Cameras whose recording is attached to a review, keyed by the camera which alerted"`
+	// A long recording is split to fit Feishu's file limit, and several cameras multiply
+	// the parts, so the total sent for one review is capped.
+	MaxClips int  `koanf:"max_clips" json:"max_clips,omitempty" minimum:"1" doc:"Maximum number of video segments sent for one review" default:"15"`
+	Insecure bool `koanf:"ignoressl" json:"ignoressl,omitempty" enum:"true,false" doc:"Ignore TLS/SSL errors" default:"false"`
 }
 
 type Matrix struct {

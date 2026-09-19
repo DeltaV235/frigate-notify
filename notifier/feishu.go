@@ -416,14 +416,27 @@ func feishuSendReviews(reviews []models.Review) {
 			}
 		}
 
+		// Several cameras multiply the parts a recording is split into, so the total
+		// sent for one review is capped
+		limit := profile.MaxClips
+		if limit < 1 {
+			limit = 15
+		}
+
 		var clipKeys []feishuClip
 		coverKey := ""
 		if profile.SendClip {
 			// A recording longer than Feishu's file limit comes back as several segments
 			for _, review := range members {
+				if len(clipKeys) >= limit {
+					break
+				}
 				clipKeys = append(clipKeys, media.clipKeys(profile, review)...)
 			}
-			clipKeys = append(clipKeys, feishuExtraClips(media, profile, members)...)
+			clipKeys = append(clipKeys, feishuExtraClips(media, profile, members, limit-len(clipKeys))...)
+			if len(clipKeys) > limit {
+				clipKeys = clipKeys[:limit]
+			}
 
 			if len(clipKeys) > 0 {
 				coverKey = feishuClipCover(media, profile, members, clipKeys[0], gifKeys)
@@ -465,7 +478,7 @@ func feishuSendReviews(reviews []models.Review) {
 
 		status := feishuStatus(id)
 		feishuMessageMu.Lock()
-		err := feishuSendReviewPost(profile, title, paragraphs, clipKeys, coverKey)
+		err := feishuSendReviewPost(profile, title, paragraphs, clipKeys, coverKey, description)
 		feishuMessageMu.Unlock()
 		if err != nil {
 			log.Warn().
@@ -490,10 +503,13 @@ func feishuSendReviews(reviews []models.Review) {
 	feishuFinishReviews(reviews)
 }
 
-// feishuExtraClips collects the configured extra camera angles covering the period the
-// reviews span. Cameras which alerted themselves are skipped - their own recording is
-// already part of the message.
-func feishuExtraClips(media *feishuReviewMedia, profile models.Feishu, members []models.Review) []feishuClip {
+// feishuExtraClips collects the extra camera angles configured for the cameras being
+// notified, covering the period the reviews span. Cameras which alerted themselves are
+// skipped - their own recording is already part of the message.
+func feishuExtraClips(media *feishuReviewMedia, profile models.Feishu, members []models.Review, limit int) []feishuClip {
+	if limit <= 0 {
+		return nil
+	}
 	cameras := feishuExtraCameras(profile, members)
 	if len(cameras) == 0 {
 		return nil
@@ -502,23 +518,36 @@ func feishuExtraClips(media *feishuReviewMedia, profile models.Feishu, members [
 
 	var clips []feishuClip
 	for _, camera := range cameras {
+		if len(clips) >= limit {
+			break
+		}
 		clips = append(clips, media.extraClipKeys(profile, camera, start, end)...)
+	}
+	if len(clips) > limit {
+		clips = clips[:limit]
 	}
 	return clips
 }
 
-// feishuExtraCameras returns the configured extra angles which are not already part of
-// the notification, so a camera whose own alert is being sent is never attached twice
+// feishuExtraCameras returns the configured extra angles for the cameras being notified,
+// which are not already part of the notification. The angles are looked up per camera,
+// so an alert only carries the ones belonging to it, and a camera whose own recording is
+// already in the message is never attached twice.
 func feishuExtraCameras(profile models.Feishu, members []models.Review) []string {
 	var cameras []string
-	for _, camera := range profile.ExtraCameras {
-		if camera == "" {
-			continue
+	for _, review := range members {
+		for _, camera := range profile.ExtraCameras[review.Camera] {
+			if camera == "" || camera == review.Camera {
+				continue
+			}
+			if slices.ContainsFunc(members, func(member models.Review) bool { return member.Camera == camera }) {
+				continue
+			}
+			if slices.Contains(cameras, camera) {
+				continue
+			}
+			cameras = append(cameras, camera)
 		}
-		if slices.ContainsFunc(members, func(review models.Review) bool { return review.Camera == camera }) {
-			continue
-		}
-		cameras = append(cameras, camera)
 	}
 	return cameras
 }
@@ -578,7 +607,7 @@ func feishuFinishReviews(reviews []models.Review) {
 // "Unable to view message, please upgrade to the latest version of Feishu" in the
 // client, so exactly one video is ever put inside it.
 func feishuSendReviewPost(profile models.Feishu, title string, paragraphs [][]feishuPostNode,
-	clips []feishuClip, coverKey string) error {
+	clips []feishuClip, coverKey string, description feishuDescription) error {
 	if len(clips) == 0 {
 		return feishuSendPost(profile, title, paragraphs)
 	}
@@ -595,46 +624,57 @@ func feishuSendReviewPost(profile models.Feishu, title string, paragraphs [][]fe
 		return feishuSendMedia(profile, clips[0].fileKey, coverKey)
 	}
 
-	// A notification carrying several cameras has to say which one each video came from,
-	// otherwise the segments are indistinguishable
-	labelled := slices.ContainsFunc(clips, func(clip feishuClip) bool {
+	// Several cameras were merged, so each segment has to say which one it came from
+	merged := slices.ContainsFunc(clips, func(clip feishuClip) bool {
 		return clip.camera != clips[0].camera
 	})
 
 	// Remaining segments go out as their own messages, each with the cover matching
 	// the point in the recording it starts at
 	for i, clip := range clips[1:] {
-		var err error
-		if labelled {
-			err = feishuSendMediaLabelled(profile, clip, i+2, len(clips))
-		} else {
-			err = feishuSendMedia(profile, clip.fileKey, clip.coverKey)
-		}
-		if err != nil {
+		caption := feishuClipCaption(clip, description, i+2, len(clips), merged)
+		if err := feishuSendMediaLabelled(profile, clip, caption); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// feishuSendMediaLabelled sends a clip as its own message naming the camera it came from.
-// A standalone media message cannot carry any text, so the clip is sent as a rich text
-// message holding a single video instead - the same shape as the one inside the main
-// message, which renders reliably.
-func feishuSendMediaLabelled(profile models.Feishu, clip feishuClip, index int, total int) error {
-	label := "▍" + feishuCameraName(clip.camera)
-	if total > 1 {
-		label = fmt.Sprintf("▍%s（%d/%d）", feishuCameraName(clip.camera), index, total)
+// feishuClipCaption labels a standalone video segment. The GenAI title describes the
+// whole event, so it becomes the caption; a merged notification names the camera as
+// well, since several cameras contributed and a video would otherwise be unattributable.
+func feishuClipCaption(clip feishuClip, description feishuDescription, index int, total int, merged bool) string {
+	camera := feishuCameraName(clip.camera)
+	caption := description.Title
+	switch {
+	case caption == "":
+		// No GenAI title to describe the event, so the camera is all there is
+		caption = camera
+	case merged:
+		caption = fmt.Sprintf("%s · %s", caption, camera)
 	}
+	if total > 1 {
+		caption = fmt.Sprintf("%s（%d/%d）", caption, index, total)
+	}
+	return "▍" + caption
+}
+
+// feishuSendMediaLabelled sends a clip as its own captioned message. A standalone media
+// message cannot carry any text, so the clip goes as a rich text message holding a single
+// video instead - the same shape as the one inside the main message, which renders
+// reliably.
+func feishuSendMediaLabelled(profile models.Feishu, clip feishuClip, caption string) error {
 	paragraphs := [][]feishuPostNode{
-		{{Tag: "text", Text: label}},
+		{{Tag: "text", Text: caption}},
+		// The caption and the video must not butt up against each other
+		feishuBlankParagraph(),
 		{{Tag: "media", FileKey: clip.fileKey, ImageKey: clip.coverKey}},
 	}
-	if err := feishuSendPost(profile, label, paragraphs); err != nil {
+	if err := feishuSendPost(profile, strings.TrimPrefix(caption, "▍"), paragraphs); err != nil {
 		log.Warn().
 			Str("camera", clip.camera).
 			Err(err).
-			Msg("Feishu rejected a labelled video message, sending it without a caption")
+			Msg("Feishu rejected a captioned video message, sending it without a caption")
 		return feishuSendMedia(profile, clip.fileKey, clip.coverKey)
 	}
 	return nil
@@ -828,8 +868,17 @@ func currentFeishuLinks() feishuLinks {
 	}
 }
 
-// feishuCameraName transforms camera names, example: "test_camera" to "Test Camera"
+// feishuCameraName returns the name a camera is shown under: the friendly name
+// configured in Frigate when there is one, otherwise its internal name tidied up.
 func feishuCameraName(camera string) string {
+	if camera == "" {
+		return ""
+	}
+	loadFrigateNames()
+	if friendly := feishuCachedCameraNames()[camera]; friendly != "" {
+		return friendly
+	}
+	// No friendly name configured - "test_camera" reads better as "Test Camera"
 	caser := cases.Title(language.Und)
 	return caser.String(strings.ReplaceAll(camera, "_", " "))
 }
