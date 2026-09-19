@@ -8,6 +8,19 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// firstMatch returns the first value which appears in the block list, or "" when none do
+func firstMatch(values []string, blockList []string) string {
+	if len(blockList) == 0 {
+		return ""
+	}
+	for _, value := range values {
+		if slices.Contains(blockList, value) {
+			return value
+		}
+	}
+	return ""
+}
+
 // checkAlertFilters will determine which notification provider is able to send this alert
 func checkAlertFilters(events []models.Event, filters models.AlertFilter, provider notifMeta) bool {
 	log.Trace().
@@ -61,6 +74,40 @@ func checkAlertFilters(events []models.Event, filters models.AlertFilter, provid
 			Str("provider", provider.name).
 			Int("provider_id", provider.index).
 			Msg("Notification droppped - Quiet hours")
+		return false
+	}
+
+	// Exclusions run before the allow lists, so a blocked value always wins
+	if blocked := firstMatch(cameras, filters.BlockCameras); blocked != "" {
+		log.Debug().
+			Str("provider", provider.name).
+			Int("provider_id", provider.index).
+			Str("camera", blocked).
+			Msg("Notification droppped - Camera is on the block list")
+		return false
+	}
+	if blocked := firstMatch(zones, filters.BlockZones); blocked != "" {
+		log.Debug().
+			Str("provider", provider.name).
+			Int("provider_id", provider.index).
+			Str("zone", blocked).
+			Msg("Notification droppped - Zone is on the block list")
+		return false
+	}
+	if blocked := firstMatch(labels, filters.BlockLabels); blocked != "" {
+		log.Debug().
+			Str("provider", provider.name).
+			Int("provider_id", provider.index).
+			Str("label", blocked).
+			Msg("Notification droppped - Label is on the block list")
+		return false
+	}
+	if blocked := firstMatch(sublabels, filters.BlockSublabels); blocked != "" {
+		log.Debug().
+			Str("provider", provider.name).
+			Int("provider_id", provider.index).
+			Str("sublabel", blocked).
+			Msg("Notification droppped - Sublabel is on the block list")
 		return false
 	}
 

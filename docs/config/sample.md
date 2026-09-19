@@ -94,7 +94,26 @@ alerts:
     webhook:
     disable_embed:
     template:
-  
+
+  feishu:
+    enabled: false
+    server:
+    app_id:
+    app_secret:
+    chat_id:
+    send_text:
+    send_snapshot:
+    send_preview:
+    send_clip:
+    clip_source:
+    genai_timeout:
+    label_names:
+    gif_repeats:
+    merge_window:
+    extra_cameras:
+    ignoressl:
+    template:
+
   gotify:
     enabled: false
     server:

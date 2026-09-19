@@ -71,6 +71,25 @@ func SendAlert(events []models.Event) {
 			}
 		}
 	}
+	// Feishu
+	for id, profile := range config.ConfigData.Alerts.Feishu {
+		if profile.Enabled {
+			provider := notifMeta{name: "feishu", index: id}
+			if checkAlertFilters(events, profile.Filters, provider) {
+				// Reserve this profile for the review, so that Frigate sending both
+				// a `new` & an `update` message cannot produce duplicate notifications
+				if !feishuClaimReview(event, profile, id) {
+					continue
+				}
+				if !feishuDispatch(func() {
+					SendFeishuMessage(event, bytes.NewReader(snap), provider)
+				}) {
+					// Shutting down - release the reservation so it does not linger
+					feishuFailReview(event.Extra.ReviewID, id)
+				}
+			}
+		}
+	}
 	// Gotify
 	for id, profile := range config.ConfigData.Alerts.Gotify {
 		if profile.Enabled {
@@ -336,7 +355,7 @@ func renderMessage(sourceTemplate string, event models.Event, mtype string, prov
 	// Render template
 	var tmpl *template.Template
 	var err error
-	if sourceTemplate == "markdown" || sourceTemplate == "plaintext" || sourceTemplate == "html" || sourceTemplate == "json" {
+	if sourceTemplate == "markdown" || sourceTemplate == "plaintext" || sourceTemplate == "html" || sourceTemplate == "json" || sourceTemplate == "feishu" {
 		tmpl = template.Must(template.ParseFS(TemplateFiles, "templates/"+sourceTemplate+".template"))
 	} else {
 		tmpl, err = template.New("custom").Funcs(template.FuncMap{"env": includeenv}).Parse(sourceTemplate)

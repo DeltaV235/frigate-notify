@@ -61,6 +61,16 @@ The following filters are currently available for alerts:
 - **cameras** - List of one or more cameras
 - **quiet** - Start/Stop times for quiet hours (see [here](https://frigate-notify.0x2142.com/latest/config/file/#quiet-hours) for more information on how to configure this)
 
+Each of the lists above is an allow list - an event is sent when it matches at least one entry. To exclude notifications instead, use the matching `block_` filters:
+
+- **block_cameras** - List of cameras that will never use this provider
+- **block_zones** - List of zones that will never use this provider
+- **block_labels** - List of labels that will never use this provider
+- **block_sublabels** - List of sublabels that will never use this provider
+
+!!!info
+    Block filters are applied **before** the allow lists, so a blocked value always wins. A block list on its own is enough to drop notifications - no allow list is required.
+
 Example below uses Ntfy to demonstrate configuring filters - but this works with any alert provider:
 
 ```yaml title="Config File Snippet"
@@ -74,6 +84,8 @@ alerts:
           - driveway
         labels:
           - car
+        block_sublabels:
+          - delivery_person
           - person
         sublabels:
         cameras:

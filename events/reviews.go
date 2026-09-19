@@ -51,6 +51,8 @@ func processReview(review models.Review) {
 			audioEvent.StartTime = review.StartTime
 			audioEvent.Extra.Audio = strings.Join(review.Data.Audio, ",")
 			audioEvent.Camera = review.Camera
+			audioEvent.Extra.ReviewID = review.ID
+			audioEvent.Extra.ReviewSeverity = review.Severity
 			audioEvent.Extra.ReviewLink = config.ConfigData.Frigate.PublicURL + "/review?id=" + review.ID
 			notifier.SendAlert([]models.Event{audioEvent})
 			return
@@ -102,6 +104,8 @@ func processReview(review models.Review) {
 		}
 
 		// Add special link to review page
+		detection.Extra.ReviewID = review.ID
+		detection.Extra.ReviewSeverity = review.Severity
 		detection.Extra.ReviewLink = config.ConfigData.Frigate.PublicURL + "/review?id=" + review.ID
 
 		detections = append(detections, detection)

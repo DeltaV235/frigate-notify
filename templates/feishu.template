@@ -1,0 +1,2 @@
+{{ if ge (len .Extra.FriendlyLabelList) 1 }}检测到 {{ .Extra.FriendlyLabelList }}{{ end }}{{ if and (ge (len .Extra.FriendlyLabelList) 1) (ge (len .Extra.FriendlyZoneList) 1) }}，{{ end }}{{ if ge (len .Extra.FriendlyZoneList) 1 }}区域：{{ .Extra.FriendlyZoneList }}{{ end }}
+时间：{{ .Extra.FormattedTime }}

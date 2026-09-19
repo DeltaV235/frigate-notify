@@ -132,6 +132,10 @@ func main() {
 	events.InitZoneCache()
 	defer events.CloseZoneCache()
 
+	// Set up Feishu review state cache
+	notifier.InitFeishuCache()
+	defer notifier.CloseFeishuCache()
+
 	// Start API server if enabled
 	if config.ConfigData.App.API.Enabled {
 		err := api.RunAPIServer()

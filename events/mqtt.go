@@ -10,6 +10,7 @@ import (
 
 	"github.com/0x2142/frigate-notify/config"
 	"github.com/0x2142/frigate-notify/models"
+	"github.com/0x2142/frigate-notify/notifier"
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
 
@@ -113,6 +114,11 @@ func handleMQTTMsg(client mqtt.Client, msg mqtt.Message) {
 		var review models.MQTTReview
 		json.Unmarshal(msg.Payload(), &review)
 
+		// Frigate publishes GenAI descriptions as their own `reviews` message once a
+		// review has ended, rather than attaching them to new/update/end. Capture them
+		// ahead of the type switch so ordering against the `end` message does not matter.
+		notifier.CacheReviewDescription(review.After.Review)
+
 		switch review.Type {
 		case "new":
 			log.Debug().
@@ -135,6 +141,7 @@ func handleMQTTMsg(client mqtt.Client, msg mqtt.Message) {
 					CurrentZones: review.After.Data.Zones,
 				})
 			}
+			notifier.SendFeishuReviewEnd(review.After.Review)
 		}
 	case "events":
 		var event models.MQTTEvent

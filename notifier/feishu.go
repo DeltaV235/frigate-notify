@@ -1,0 +1,1169 @@
+package notifier
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rs/zerolog/log"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
+
+	"github.com/0x2142/frigate-notify/config"
+	"github.com/0x2142/frigate-notify/models"
+	"github.com/0x2142/frigate-notify/util"
+)
+
+const (
+	feishuTokenPath     = "/open-apis/auth/v3/tenant_access_token/internal"
+	feishuImagePath     = "/open-apis/im/v1/images"
+	feishuFilePath      = "/open-apis/im/v1/files"
+	feishuMessagePath   = "/open-apis/im/v1/messages"
+	feishuMessageParams = "?receive_id_type=chat_id"
+
+	feishuJSONContentType = "application/json; charset=utf-8"
+
+	// Feishu platform limits
+	feishuMaxImageBytes = 10 * 1024 * 1024
+	feishuMaxFileBytes  = 30 * 1024 * 1024
+
+	feishuMaxTitleRunes = 100
+
+	// Height of the snapshot taken for a video segment's cover
+	feishuCoverHeight = 480
+
+	// Feishu re-issues a token once less than 30 minutes remain, so refresh early
+	feishuTokenRefreshMargin = 30 * time.Minute
+)
+
+// Feishu error codes which mean the access token is no longer usable
+var feishuAuthErrorCodes = []int{99991661, 99991663, 99991664, 99991668, 99991671}
+
+// feishuAPIError represents a non-zero `code` in a Feishu API response envelope
+type feishuAPIError struct {
+	Code int
+	Msg  string
+}
+
+func (e *feishuAPIError) Error() string {
+	return fmt.Sprintf("feishu api error %v: %v", e.Code, e.Msg)
+}
+
+// feishuTokenEntry caches a tenant access token for a single app
+type feishuTokenEntry struct {
+	mu     sync.Mutex
+	token  string
+	expiry time.Time
+}
+
+var feishuTokens sync.Map
+
+// feishuProfile returns the config for a profile, tolerating a concurrent config
+// reload which may have replaced the profile slice while a notification was in flight.
+func feishuProfile(profileID int) (models.Feishu, bool) {
+	profiles := config.ConfigData.Alerts.Feishu
+	if profileID < 0 || profileID >= len(profiles) {
+		return models.Feishu{}, false
+	}
+	return profiles[profileID], true
+}
+
+// feishuStatus returns the status entry for a profile. A scratch entry is returned
+// when the profile has gone away, so that a reload during a notification cannot panic.
+func feishuStatus(profileID int) *models.NotifierStatus {
+	statuses := config.Internal.Status.Notifications.Feishu
+	if profileID >= 0 && profileID < len(statuses) {
+		return &statuses[profileID]
+	}
+	return &models.NotifierStatus{}
+}
+
+// SendFeishuMessage forwards alert messages to a Feishu chat.
+// Call it through feishuDispatch, which tracks the goroutine for shutdown.
+func SendFeishuMessage(event models.Event, snapshot io.Reader, provider notifMeta) {
+	profile, ok := feishuProfile(provider.index)
+	if !ok {
+		log.Warn().
+			Str("event_id", event.ID).
+			Str("provider", "Feishu").
+			Int("provider_id", provider.index).
+			Msg("Feishu profile no longer configured, dropping alert")
+		feishuFailReview(event.Extra.ReviewID, provider.index)
+		return
+	}
+	status := feishuStatus(provider.index)
+
+	if err := feishuSendAlert(profile, event, snapshot); err != nil {
+		log.Warn().
+			Str("event_id", event.ID).
+			Str("provider", "Feishu").
+			Int("provider_id", provider.index).
+			Err(err).
+			Msg("Unable to send alert")
+		status.NotifFailure(err.Error())
+		if errors.Is(err, errFeishuNoContent) {
+			// Retrying cannot help, and there is no initial alert to follow up on
+			feishuSkipReview(event.Extra.ReviewID, profile.ChatID, provider.index)
+			return
+		}
+		// Release the reservation so a later review update can retry
+		feishuFailReview(event.Extra.ReviewID, provider.index)
+		return
+	}
+
+	log.Info().
+		Str("event_id", event.ID).
+		Str("provider", "Feishu").
+		Int("provider_id", provider.index).
+		Msg("Alert sent")
+	status.NotifSuccess()
+	feishuCompleteReview(event.Extra.ReviewID, provider.index)
+}
+
+const (
+	feishuAlertTitle  = "{{ .Extra.CameraName }} · 检测到{{ .Extra.FriendlyLabelList }}"
+	feishuReviewTitle = "{{ .Extra.CameraName }} · 事件回顾"
+)
+
+// feishuMessageMu serialises message sending, so that a review's video segments are
+// delivered as one uninterrupted run. Nothing may appear between them - not another
+// review's segments, and not an alert for a new event. All initial alerts therefore
+// take this lock too, and a new alert can be delayed by however long the run in
+// progress takes (a few seconds, since media is prepared before the lock is taken).
+var feishuMessageMu sync.Mutex
+
+// feishuBlankParagraph is a paragraph which renders as an empty line.
+// An empty node list is dropped by the client, so a single space is used instead.
+func feishuBlankParagraph() []feishuPostNode {
+	return []feishuPostNode{{Tag: "text", Text: " "}}
+}
+
+// errFeishuNoContent means a profile produced nothing to send, which retrying cannot fix
+var errFeishuNoContent = errors.New("no Feishu content available - check send_text & send_snapshot settings")
+
+// feishuSendAlert builds and sends the initial notification for an event
+func feishuSendAlert(profile models.Feishu, event models.Event, snapshot io.Reader) error {
+	event = feishuEnrichEvent(event, profile)
+
+	var paragraphs [][]feishuPostNode
+
+	if profile.SendText {
+		// The shared plaintext template carries a Links block with bare Frigate URLs,
+		// which reads poorly in a Feishu post - fall back to the Feishu template
+		source := "feishu"
+		if profile.Template != "" {
+			source = profile.Template
+		}
+		paragraphs = append(paragraphs, feishuTextParagraphs(renderMessage(source, event, "message", "Feishu"))...)
+	}
+
+	imageKey := ""
+	if profile.SendSnapshot && event.HasSnapshot && snapshot != nil {
+		image, err := io.ReadAll(snapshot)
+		if err != nil {
+			log.Warn().
+				Str("event_id", event.ID).
+				Err(err).
+				Msg("Unable to read snapshot for Feishu")
+		} else if len(image) > feishuMaxImageBytes {
+			log.Warn().
+				Str("event_id", event.ID).
+				Int("bytes", len(image)).
+				Msg("Snapshot exceeds Feishu image size limit, skipping")
+		} else if len(image) > 0 {
+			imageKey, err = feishuUploadImage(profile, "snapshot.jpg", image)
+			if err != nil {
+				// Image problems should not stop the notification
+				log.Warn().
+					Str("event_id", event.ID).
+					Err(err).
+					Msg("Unable to upload snapshot to Feishu, sending text only")
+				imageKey = ""
+			}
+		}
+	}
+
+	if imageKey != "" {
+		if len(paragraphs) > 0 {
+			// Blank paragraph, so the text does not butt up against the snapshot
+			paragraphs = append(paragraphs, feishuBlankParagraph())
+		}
+		paragraphs = append(paragraphs, []feishuPostNode{{Tag: "img", ImageKey: imageKey}})
+	}
+
+	if len(paragraphs) == 0 {
+		return errFeishuNoContent
+	}
+
+	var title string
+	if profile.Title != "" {
+		title = renderMessage(profile.Title, event, "title", "Feishu")
+	} else {
+		title = renderMessage(feishuAlertTitle, event, "title", "Feishu")
+	}
+
+	feishuMessageMu.Lock()
+	defer feishuMessageMu.Unlock()
+	return feishuSendPost(profile, title, paragraphs)
+}
+
+// SendFeishuReviewEnd sends the media captured over the full duration of a review.
+// Frigate only reports reviews as ended over MQTT, so this is a no-op for profiles
+// which never sent an initial alert, and when running on Web API polling.
+func SendFeishuReviewEnd(review models.Review) {
+	if review.ID == "" {
+		return
+	}
+	if state := feishuGetState(review.ID); state == nil {
+		// This review never generated a Feishu notification
+		return
+	}
+
+	dispatched := feishuDispatch(func() {
+		feishuReviewEnded(review)
+	})
+	if !dispatched {
+		// Shutting down - clean up rather than leaving the state behind
+		feishuDeleteState(review.ID)
+	}
+}
+
+// feishuReviewEnded sends the media for a finished review, joining other cameras
+// covering the same area when merging is configured.
+func feishuReviewEnded(review models.Review) {
+	review = feishuFinaliseReviewWindow(review)
+
+	session, created := feishuMergeReviewEnd(review, feishuMergeWindow(review.ID))
+	if session == nil {
+		// Nothing else is covering this area, so this review stands alone
+		feishuSendReviews([]models.Review{review})
+		return
+	}
+	log.Debug().
+		Str("review_id", review.ID).
+		Str("anchor", session.anchor).
+		Bool("created", created).
+		Msg("Review handed to a merge session")
+
+	if !created {
+		// The session which claimed this review has a driver already, which sends it
+		return
+	}
+	if feishuDispatch(session.run) {
+		return
+	}
+	// Shutdown began before a driver could start, so the expected members would wait
+	// forever - release them and send this review on its own
+	session.abandon()
+	feishuSendReviews([]models.Review{review})
+}
+
+// feishuFinaliseReviewWindow makes sure a review's time window can actually be used
+// to request a recording.
+//
+// Frigate reports end_time as null until a segment is finalised, which decodes into
+// a zero float, and it uses a max-int sentinel while an event is indefinite. Either
+// value leaves the window unusable, and without a window the review recording cannot
+// be requested at all - so the finalised values are fetched from Frigate instead.
+func feishuFinaliseReviewWindow(review models.Review) models.Review {
+	if feishuWindowUsable(review) {
+		return review
+	}
+
+	detail, ok := getReviewDetail(review.ID)
+	if !ok || !feishuWindowUsable(detail) {
+		log.Warn().
+			Str("review_id", review.ID).
+			Float64("start_time", review.StartTime).
+			Float64("end_time", review.EndTime).
+			Msg("Review window is unusable, review recording will be skipped")
+		return review
+	}
+
+	log.Debug().
+		Str("review_id", review.ID).
+		Float64("start_time", review.StartTime).
+		Float64("end_time", review.EndTime).
+		Msg("Review window from MQTT was unusable, using the finalised values from Frigate")
+	review.StartTime = detail.StartTime
+	review.EndTime = detail.EndTime
+	if review.Camera == "" {
+		review.Camera = detail.Camera
+	}
+	return review
+}
+
+// feishuWindowUsable reports whether a review's time window can be used to request
+// a recording from Frigate
+func feishuWindowUsable(review models.Review) bool {
+	if review.Camera == "" || review.StartTime <= 0 || review.EndTime <= review.StartTime {
+		return false
+	}
+	// Reject Frigate's max-int sentinel for indefinite events, and anything else
+	// implausibly far in the future
+	return review.EndTime < float64(time.Now().Add(24*time.Hour).Unix())
+}
+
+// feishuSendReviews sends one notification covering every review in the list. A single
+// review is the common case; several arrive when cameras covering the same area alerted
+// together and their media is being merged.
+func feishuSendReviews(reviews []models.Review) {
+	if len(reviews) == 0 {
+		return
+	}
+	// Take a snapshot of the config - a concurrent reload replaces ConfigData,
+	// and this can outlive it
+	profiles := slices.Clone(config.ConfigData.Alerts.Feishu)
+	if len(profiles) == 0 {
+		feishuFinishReviews(reviews)
+		return
+	}
+	links := currentFeishuLinks()
+	// The review which ended first describes the whole event
+	anchor := reviews[0]
+
+	// A short review can end before the initial alert has finished sending, and
+	// util.HTTPPost retries transport failures for several seconds, so wait a while
+	for _, review := range reviews {
+		state := feishuGetState(review.ID)
+		if state == nil {
+			continue
+		}
+		for i := 0; i < 60 && state.Pending() > 0; i++ {
+			time.Sleep(500 * time.Millisecond)
+		}
+		if state.Pending() > 0 {
+			log.Warn().
+				Str("review_id", review.ID).
+				Msg("Initial Feishu alert still in flight, sending review media anyway")
+		}
+	}
+
+	// Group the reviews by destination. A review only contributes to a chat its own
+	// alert reached, so media from a camera a chat never saw never lands in it.
+	order := make([]feishuTarget, 0, len(reviews))
+	grouped := make(map[feishuTarget][]models.Review)
+	for _, review := range reviews {
+		state := feishuGetState(review.ID)
+		if state == nil {
+			continue
+		}
+		for _, target := range state.Alerted() {
+			if _, known := grouped[target]; !known {
+				order = append(order, target)
+			}
+			grouped[target] = append(grouped[target], review)
+		}
+	}
+	if len(order) == 0 {
+		for _, review := range reviews {
+			log.Warn().
+				Str("review_id", review.ID).
+				Msg("No Feishu profiles completed the initial alert, skipping review media")
+		}
+		feishuFinishReviews(reviews)
+		return
+	}
+
+	var description feishuDescription
+	if timeout := descriptionTimeout(profiles, order); timeout > 0 {
+		description = feishuWaitForDescription(anchor.ID, timeout)
+	}
+
+	log.Debug().
+		Str("review_id", anchor.ID).
+		Int("reviews", len(reviews)).
+		Int("targets", len(order)).
+		Msg("Sending review media")
+
+	media := &feishuReviewMedia{}
+	for _, target := range order {
+		id := target.profileID
+		if id < 0 || id >= len(profiles) {
+			continue
+		}
+		profile := profiles[id]
+		if !profile.Enabled {
+			continue
+		}
+		// A config reload can reorder or replace profiles, so make sure this is still
+		// the same chat the initial alert was delivered to
+		if profile.ChatID != target.chatID {
+			log.Warn().
+				Str("review_id", anchor.ID).
+				Int("provider_id", id).
+				Msg("Feishu profile changed since the initial alert, skipping review media")
+			continue
+		}
+		members := grouped[target]
+		event := feishuEnrichReviewEvent(feishuEventFromReviews(members, links), profile, members)
+
+		// Every camera in the notification contributes its own preview
+		var gifKeys []string
+		if profile.SendPreview {
+			for _, review := range members {
+				if key := media.previewKey(profile, review.ID); key != "" {
+					gifKeys = append(gifKeys, key)
+				}
+			}
+		}
+
+		var clipKeys []feishuClip
+		coverKey := ""
+		if profile.SendClip {
+			// A recording longer than Feishu's file limit comes back as several segments
+			for _, review := range members {
+				clipKeys = append(clipKeys, media.clipKeys(profile, review)...)
+			}
+			clipKeys = append(clipKeys, feishuExtraClips(media, profile, members)...)
+
+			if len(clipKeys) > 0 {
+				coverKey = feishuClipCover(media, profile, members, clipKeys[0], gifKeys)
+				// Covers for the standalone segments are fetched and uploaded up front,
+				// so the send lock only ever covers the messages themselves
+				for i := 1; i < len(clipKeys); i++ {
+					clipKeys[i].coverKey = media.segmentCoverKeyFor(profile,
+						clipKeys[i].camera, clipKeys[i].startTime)
+				}
+			}
+		}
+		if coverKey == "" && len(gifKeys) > 0 {
+			coverKey = gifKeys[0]
+		}
+
+		paragraphs := feishuReviewText(event, description, profile)
+		if len(paragraphs) > 0 && (len(gifKeys) > 0 || len(clipKeys) > 0) {
+			// Blank paragraph, so the text does not butt up against the media
+			paragraphs = append(paragraphs, feishuBlankParagraph())
+		}
+		for _, key := range gifKeys {
+			paragraphs = append(paragraphs, []feishuPostNode{{Tag: "img", ImageKey: key}})
+		}
+
+		if len(paragraphs) == 0 && len(clipKeys) == 0 {
+			log.Debug().
+				Str("review_id", anchor.ID).
+				Int("provider_id", id).
+				Msg("No Feishu review content available, nothing to send")
+			continue
+		}
+
+		var title string
+		if profile.Title != "" {
+			title = renderMessage(profile.Title, event, "title", "Feishu")
+		} else {
+			title = renderMessage(feishuReviewTitle, event, "title", "Feishu")
+		}
+
+		status := feishuStatus(id)
+		feishuMessageMu.Lock()
+		err := feishuSendReviewPost(profile, title, paragraphs, clipKeys, coverKey)
+		feishuMessageMu.Unlock()
+		if err != nil {
+			log.Warn().
+				Str("review_id", anchor.ID).
+				Str("provider", "Feishu").
+				Int("provider_id", id).
+				Err(err).
+				Msg("Unable to send review media")
+			status.NotifFailure(err.Error())
+			continue
+		}
+
+		log.Info().
+			Str("review_id", anchor.ID).
+			Str("provider", "Feishu").
+			Int("provider_id", id).
+			Int("clips", len(clipKeys)).
+			Msg("Review media sent")
+		status.NotifSuccess()
+	}
+
+	feishuFinishReviews(reviews)
+}
+
+// feishuExtraClips collects the configured extra camera angles covering the period the
+// reviews span. Cameras which alerted themselves are skipped - their own recording is
+// already part of the message.
+func feishuExtraClips(media *feishuReviewMedia, profile models.Feishu, members []models.Review) []feishuClip {
+	cameras := feishuExtraCameras(profile, members)
+	if len(cameras) == 0 {
+		return nil
+	}
+	start, end := feishuReviewWindow(members)
+
+	var clips []feishuClip
+	for _, camera := range cameras {
+		clips = append(clips, media.extraClipKeys(profile, camera, start, end)...)
+	}
+	return clips
+}
+
+// feishuExtraCameras returns the configured extra angles which are not already part of
+// the notification, so a camera whose own alert is being sent is never attached twice
+func feishuExtraCameras(profile models.Feishu, members []models.Review) []string {
+	var cameras []string
+	for _, camera := range profile.ExtraCameras {
+		if camera == "" {
+			continue
+		}
+		if slices.ContainsFunc(members, func(review models.Review) bool { return review.Camera == camera }) {
+			continue
+		}
+		cameras = append(cameras, camera)
+	}
+	return cameras
+}
+
+// feishuReviewWindow returns the period the reviews span, so that extra angles cover
+// everything the alerting cameras saw
+func feishuReviewWindow(reviews []models.Review) (float64, float64) {
+	if len(reviews) == 0 {
+		return 0, 0
+	}
+	start, end := reviews[0].StartTime, reviews[0].EndTime
+	for _, review := range reviews {
+		if review.StartTime > 0 && (start <= 0 || review.StartTime < start) {
+			start = review.StartTime
+		}
+		if review.EndTime > end {
+			end = review.EndTime
+		}
+	}
+	return start, end
+}
+
+// feishuClipCover picks the cover for the video which rides inside the message: a
+// snapshot without bounding boxes from the review it came from, falling back to a
+// preview image when that camera has no detection to take one from.
+func feishuClipCover(media *feishuReviewMedia, profile models.Feishu,
+	members []models.Review, clip feishuClip, gifKeys []string) string {
+	for _, review := range members {
+		if review.Camera != clip.camera {
+			continue
+		}
+		if key := media.cleanSnapshotKey(profile, review); key != "" {
+			return key
+		}
+		break
+	}
+	if len(gifKeys) > 0 {
+		return gifKeys[0]
+	}
+	return ""
+}
+
+// feishuFinishReviews releases the state kept for reviews which have been sent
+func feishuFinishReviews(reviews []models.Review) {
+	for _, review := range reviews {
+		feishuDeleteState(review.ID)
+		deleteCachedReviewDescription(review.ID)
+		feishuReleaseReview(review.ID)
+	}
+}
+
+// feishuSendReviewPost sends the review notification. The first video segment rides
+// along inside the rich text message; any further segments follow as standalone
+// media messages.
+//
+// A post carrying more than one `media` node is accepted by the API but renders as
+// "Unable to view message, please upgrade to the latest version of Feishu" in the
+// client, so exactly one video is ever put inside it.
+func feishuSendReviewPost(profile models.Feishu, title string, paragraphs [][]feishuPostNode,
+	clips []feishuClip, coverKey string) error {
+	if len(clips) == 0 {
+		return feishuSendPost(profile, title, paragraphs)
+	}
+
+	withClip := append(slices.Clone(paragraphs),
+		[]feishuPostNode{{Tag: "media", FileKey: clips[0].fileKey, ImageKey: coverKey}})
+	if err := feishuSendPost(profile, title, withClip); err != nil {
+		log.Warn().
+			Err(err).
+			Msg("Feishu rejected the video attachment in a rich text message, sending it separately")
+		if err := feishuSendPost(profile, title, paragraphs); err != nil {
+			return err
+		}
+		return feishuSendMedia(profile, clips[0].fileKey, coverKey)
+	}
+
+	// A notification carrying several cameras has to say which one each video came from,
+	// otherwise the segments are indistinguishable
+	labelled := slices.ContainsFunc(clips, func(clip feishuClip) bool {
+		return clip.camera != clips[0].camera
+	})
+
+	// Remaining segments go out as their own messages, each with the cover matching
+	// the point in the recording it starts at
+	for i, clip := range clips[1:] {
+		var err error
+		if labelled {
+			err = feishuSendMediaLabelled(profile, clip, i+2, len(clips))
+		} else {
+			err = feishuSendMedia(profile, clip.fileKey, clip.coverKey)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// feishuSendMediaLabelled sends a clip as its own message naming the camera it came from.
+// A standalone media message cannot carry any text, so the clip is sent as a rich text
+// message holding a single video instead - the same shape as the one inside the main
+// message, which renders reliably.
+func feishuSendMediaLabelled(profile models.Feishu, clip feishuClip, index int, total int) error {
+	label := "▍" + feishuCameraName(clip.camera)
+	if total > 1 {
+		label = fmt.Sprintf("▍%s（%d/%d）", feishuCameraName(clip.camera), index, total)
+	}
+	paragraphs := [][]feishuPostNode{
+		{{Tag: "text", Text: label}},
+		{{Tag: "media", FileKey: clip.fileKey, ImageKey: clip.coverKey}},
+	}
+	if err := feishuSendPost(profile, label, paragraphs); err != nil {
+		log.Warn().
+			Str("camera", clip.camera).
+			Err(err).
+			Msg("Feishu rejected a labelled video message, sending it without a caption")
+		return feishuSendMedia(profile, clip.fileKey, clip.coverKey)
+	}
+	return nil
+}
+
+// feishuSendMedia sends a video as a standalone media message
+func feishuSendMedia(profile models.Feishu, fileKey string, coverKey string) error {
+	log.Debug().
+		Str("file_key", keyPrefix(fileKey)).
+		Str("cover", keyPrefix(coverKey)).
+		Msg("Sending standalone Feishu media message")
+	content := map[string]string{"file_key": fileKey}
+	if coverKey != "" {
+		content["image_key"] = coverKey
+	}
+	encoded, err := json.Marshal(content)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(feishuMessageRequest{
+		ReceiveID: profile.ChatID,
+		MsgType:   "media",
+		Content:   string(encoded),
+	})
+	if err != nil {
+		return err
+	}
+	_, err = feishuPost(profile, feishuMessagePath, feishuMessageParams, payload, feishuJSONContentType)
+	return err
+}
+
+// descriptionTimeout returns the longest GenAI wait requested by any notified profile
+func descriptionTimeout(profiles []models.Feishu, alerted []feishuTarget) int {
+	timeout := 0
+	for _, target := range alerted {
+		id := target.profileID
+		if id >= 0 && id < len(profiles) && profiles[id].GenAITimeout > timeout {
+			timeout = profiles[id].GenAITimeout
+		}
+	}
+	return timeout
+}
+
+// feishuWaitForDescription waits for the GenAI review description to arrive over MQTT,
+// falling back to a single API lookup if it never shows up.
+func feishuWaitForDescription(reviewID string, timeout int) feishuDescription {
+	if description, ok := getCachedReviewDescription(reviewID); ok {
+		return description
+	}
+
+	deadline := time.Now().Add(time.Duration(timeout) * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(time.Second)
+		if description, ok := getCachedReviewDescription(reviewID); ok {
+			return description
+		}
+	}
+
+	// Nothing arrived over MQTT - fall back to asking Frigate directly
+	if review, ok := getReviewDetail(reviewID); ok {
+		if description := feishuDescriptionFromReview(review); !description.Empty() {
+			log.Debug().
+				Str("review_id", reviewID).
+				Msg("Collected GenAI review description via API")
+			return description
+		}
+	}
+
+	log.Debug().
+		Str("review_id", reviewID).
+		Msg("No GenAI review description available, using default template")
+	return feishuDescription{}
+}
+
+// feishuReviewText builds the text paragraphs of a review end notification
+func feishuReviewText(event models.Event, description feishuDescription, profile models.Feishu) [][]feishuPostNode {
+	if !profile.SendText {
+		// This profile only wants media
+		return nil
+	}
+	if !description.Empty() {
+		header := description.Title
+		if header == "" {
+			header = feishuReviewHeader(event)
+		}
+		// Plain text only. Both ways of emphasising this line break the message for
+		// apps like this one:
+		//   - the `md` tag is rejected by older clients ("please upgrade to view")
+		//   - the `style` field is documented as unsupported for custom bot apps
+		// A leading marker keeps the line readable as a heading without either.
+		paragraphs := [][]feishuPostNode{{{Tag: "text", Text: "▍" + header}}}
+		return append(paragraphs, feishuTextParagraphs(description.Summary)...)
+	}
+
+	// No GenAI description available - reuse the normal notification template
+	source := "feishu"
+	if profile.Template != "" {
+		source = profile.Template
+	}
+	return feishuTextParagraphs(renderMessage(source, event, "message", "Feishu"))
+}
+
+// feishuReviewHeader is a fallback heading when GenAI produced no title
+func feishuReviewHeader(event models.Event) string {
+	header := event.Extra.CameraName
+	if header == "" {
+		header = feishuCameraName(event.Camera)
+	}
+	if event.Extra.LabelList != "" {
+		header = fmt.Sprintf("%v: %v", header, event.Extra.LabelList)
+	}
+	return header
+}
+
+// feishuEventFromReviews rebuilds an event suitable for template rendering from the
+// reviews being notified. Several reviews arrive when cameras covering the same area
+// alerted together, and the event then stands for all of them.
+func feishuEventFromReviews(reviews []models.Review, links feishuLinks) models.Event {
+	first := reviews[0]
+	event := models.Event{
+		ID:     first.ID,
+		Camera: first.Camera,
+		// Review end notifications always accompany the review's own media, so the
+		// shared templates must not report a missing snapshot
+		HasSnapshot: true,
+		HasClip:     true,
+		StartTime:   first.StartTime,
+	}
+
+	var cameras, objects, subLabels, zones, audio []string
+	for _, review := range reviews {
+		if review.Camera != "" {
+			cameras = append(cameras, feishuCameraName(review.Camera))
+		}
+		objects = append(objects, review.Data.Objects...)
+		subLabels = append(subLabels, review.Data.SubLabels...)
+		zones = append(zones, review.Data.Zones...)
+		audio = append(audio, review.Data.Audio...)
+		// The whole notification is reported from when the first camera saw something
+		if review.StartTime > 0 && (event.StartTime <= 0 || review.StartTime < event.StartTime) {
+			event.StartTime = review.StartTime
+		}
+	}
+	event.Zones = dedupeStrings(zones)
+
+	event.Extra.ReviewID = first.ID
+	event.Extra.ReviewSeverity = first.Severity
+	event.Extra.ReviewLink = feishuReviewLink(first, links)
+	event.Extra.PublicURL = links.publicURL
+	event.Extra.LocalURL = links.server
+	event.Extra.FrigateMajorVersion = links.frigateMajorVersion
+	event.Extra.CameraName = strings.Join(dedupeStrings(cameras), " / ")
+	event.Extra.LabelList = strings.Join(dedupeStrings(objects), ", ")
+	event.Extra.SubLabelList = strings.Join(dedupeStrings(subLabels), ", ")
+	event.Extra.ZoneList = strings.Join(event.Zones, ", ")
+	event.Extra.Audio = strings.Join(dedupeStrings(audio), ", ")
+	event.Extra.EventLink = links.publicURL + "/api/events/" + first.ID + "/clip.mp4"
+
+	eventTime := time.Unix(int64(event.StartTime), 0)
+	event.Extra.UnixStartTime = eventTime.Unix()
+	event.Extra.FormattedTime = eventTime.String()
+	if links.timeFormat != "" {
+		event.Extra.FormattedTime = eventTime.Format(links.timeFormat)
+	}
+	return event
+}
+
+func feishuReviewLink(review models.Review, links feishuLinks) string {
+	if review.ID == "" || links.publicURL == "" {
+		return ""
+	}
+	return links.publicURL + "/review?id=" + review.ID
+}
+
+// feishuLinks holds the config a review end notification needs. It is read once when
+// the notification is dispatched, because the goroutine behind it can outlive a
+// config reload which replaces ConfigData wholesale.
+type feishuLinks struct {
+	publicURL           string
+	server              string
+	timeFormat          string
+	frigateMajorVersion int
+}
+
+func currentFeishuLinks() feishuLinks {
+	return feishuLinks{
+		publicURL:           config.ConfigData.Frigate.PublicURL,
+		server:              config.ConfigData.Frigate.Server,
+		timeFormat:          config.ConfigData.Alerts.General.TimeFormat,
+		frigateMajorVersion: config.Internal.FrigateVersion,
+	}
+}
+
+// feishuCameraName transforms camera names, example: "test_camera" to "Test Camera"
+func feishuCameraName(camera string) string {
+	caser := cases.Title(language.Und)
+	return caser.String(strings.ReplaceAll(camera, "_", " "))
+}
+
+// Feishu API client
+// ---------------------------------------------------------------------------
+
+// feishuPost performs an authenticated POST to the Feishu API, refreshing the
+// access token and retrying once if it has been rejected.
+func feishuPost(profile models.Feishu, apiPath, params string, payload []byte, contentType string) ([]byte, error) {
+	url := strings.TrimSuffix(profile.Server, "/") + apiPath
+
+	call := func(token string) ([]byte, error) {
+		headers := []map[string]string{
+			{"Authorization": "Bearer " + token},
+			{"Content-Type": contentType},
+		}
+		body, err := util.HTTPPost(url, profile.Insecure, payload, params, headers...)
+		return feishuCheckResponse(body, err)
+	}
+
+	token, err := feishuToken(profile)
+	if err != nil {
+		return nil, err
+	}
+
+	body, err := call(token)
+	if err == nil || !feishuIsAuthError(err) {
+		return body, err
+	}
+
+	log.Debug().
+		Str("provider", "Feishu").
+		Str("url", url).
+		Msg("Feishu access token rejected, refreshing & retrying")
+	feishuInvalidateToken(profile)
+	if token, err = feishuToken(profile); err != nil {
+		return nil, err
+	}
+	return call(token)
+}
+
+// feishuCheckResponse validates a Feishu API response envelope
+func feishuCheckResponse(body []byte, httpErr error) ([]byte, error) {
+	var envelope struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		// The body is not a Feishu envelope, so the transport error is the best clue
+		if httpErr != nil {
+			return nil, httpErr
+		}
+		return nil, fmt.Errorf("unable to parse Feishu response: %w", err)
+	}
+	if envelope.Code != 0 {
+		return nil, &feishuAPIError{Code: envelope.Code, Msg: envelope.Msg}
+	}
+	if httpErr != nil {
+		return nil, httpErr
+	}
+	return body, nil
+}
+
+func feishuIsAuthError(err error) bool {
+	var apiErr *feishuAPIError
+	if errors.As(err, &apiErr) {
+		return slices.Contains(feishuAuthErrorCodes, apiErr.Code)
+	}
+	return false
+}
+
+func feishuTokenKey(profile models.Feishu) string {
+	return strings.TrimSuffix(profile.Server, "/") + "|" + profile.AppID
+}
+
+func feishuInvalidateToken(profile models.Feishu) {
+	if entry, ok := feishuTokens.Load(feishuTokenKey(profile)); ok {
+		token := entry.(*feishuTokenEntry)
+		token.mu.Lock()
+		token.token = ""
+		token.mu.Unlock()
+	}
+}
+
+// feishuToken returns a cached tenant access token, requesting a new one when needed
+func feishuToken(profile models.Feishu) (string, error) {
+	entryAny, _ := feishuTokens.LoadOrStore(feishuTokenKey(profile), &feishuTokenEntry{})
+	entry := entryAny.(*feishuTokenEntry)
+
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.token != "" && time.Now().Before(entry.expiry) {
+		return entry.token, nil
+	}
+
+	payload, err := json.Marshal(map[string]string{
+		"app_id":     profile.AppID,
+		"app_secret": profile.AppSecret,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	body, httpErr := util.HTTPPost(
+		strings.TrimSuffix(profile.Server, "/")+feishuTokenPath,
+		profile.Insecure,
+		payload,
+		"",
+		map[string]string{"Content-Type": feishuJSONContentType},
+	)
+	body, err = feishuCheckResponse(body, httpErr)
+	if err != nil {
+		return "", err
+	}
+
+	var tokenResponse struct {
+		TenantAccessToken string `json:"tenant_access_token"`
+		Expire            int    `json:"expire"`
+	}
+	if err := json.Unmarshal(body, &tokenResponse); err != nil {
+		return "", fmt.Errorf("unable to parse Feishu token response: %w", err)
+	}
+	if tokenResponse.TenantAccessToken == "" {
+		return "", errors.New("Feishu returned an empty tenant access token")
+	}
+
+	log.Debug().
+		Str("provider", "Feishu").
+		Int("expires_in", tokenResponse.Expire).
+		Msg("Obtained Feishu tenant access token")
+	entry.token = tokenResponse.TenantAccessToken
+	entry.expiry = time.Now().Add(feishuTokenLifetime(tokenResponse.Expire))
+	return entry.token, nil
+}
+
+// feishuTokenLifetime returns how long a token should be reused for.
+// Feishu tokens live for 2 hours, and are reissued when less than 30 minutes remain.
+func feishuTokenLifetime(expireSeconds int) time.Duration {
+	lifetime := time.Duration(expireSeconds) * time.Second
+	if remaining := lifetime - feishuTokenRefreshMargin; remaining > 0 {
+		return remaining
+	}
+	return lifetime / 2
+}
+
+// feishuUploadImage uploads an image & returns its image key
+func feishuUploadImage(profile models.Feishu, fileName string, image []byte) (string, error) {
+	body, contentType, err := buildMultipartBody(
+		map[string]string{"image_type": "message"}, "image", fileName, image)
+	if err != nil {
+		return "", err
+	}
+	response, err := feishuPost(profile, feishuImagePath, "", body, contentType)
+	if err != nil {
+		return "", err
+	}
+	// Uploaded resource keys are nested under `data`, unlike the flattened token response
+	var imageResponse struct {
+		Data struct {
+			ImageKey string `json:"image_key"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response, &imageResponse); err != nil {
+		return "", fmt.Errorf("unable to parse Feishu image response: %w", err)
+	}
+	if imageResponse.Data.ImageKey == "" {
+		return "", fmt.Errorf("Feishu returned an empty image key: %v", string(response))
+	}
+	return imageResponse.Data.ImageKey, nil
+}
+
+// feishuUploadFile uploads an mp4 & returns its file key
+func feishuUploadFile(profile models.Feishu, fileName string, clip []byte, durationMs int) (string, error) {
+	fields := map[string]string{
+		"file_type": "mp4",
+		"file_name": fileName,
+	}
+	if durationMs > 0 {
+		fields["duration"] = strconv.Itoa(durationMs)
+	}
+	body, contentType, err := buildMultipartBody(fields, "file", fileName, clip)
+	if err != nil {
+		return "", err
+	}
+	response, err := feishuPost(profile, feishuFilePath, "", body, contentType)
+	if err != nil {
+		return "", err
+	}
+	// Uploaded resource keys are nested under `data`, unlike the flattened token response
+	var fileResponse struct {
+		Data struct {
+			FileKey string `json:"file_key"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response, &fileResponse); err != nil {
+		return "", fmt.Errorf("unable to parse Feishu file response: %w", err)
+	}
+	if fileResponse.Data.FileKey == "" {
+		return "", fmt.Errorf("Feishu returned an empty file key: %v", string(response))
+	}
+	return fileResponse.Data.FileKey, nil
+}
+
+// buildMultipartBody assembles a multipart/form-data body in memory.
+// This is done rather than streaming so that util.HTTPPost can replay the body on retry.
+func buildMultipartBody(fields map[string]string, fileField, fileName string, fileData []byte) ([]byte, string, error) {
+	var buffer bytes.Buffer
+	writer := multipart.NewWriter(&buffer)
+	for key, value := range fields {
+		if err := writer.WriteField(key, value); err != nil {
+			return nil, "", err
+		}
+	}
+	part, err := writer.CreateFormFile(fileField, fileName)
+	if err != nil {
+		return nil, "", err
+	}
+	if _, err := part.Write(fileData); err != nil {
+		return nil, "", err
+	}
+	if err := writer.Close(); err != nil {
+		return nil, "", err
+	}
+	return buffer.Bytes(), writer.FormDataContentType(), nil
+}
+
+// ---------------------------------------------------------------------------
+// Rich text message construction
+// ---------------------------------------------------------------------------
+
+type feishuPostNode struct {
+	Tag      string `json:"tag"`
+	Text     string `json:"text,omitempty"`
+	ImageKey string `json:"image_key,omitempty"`
+	FileKey  string `json:"file_key,omitempty"`
+}
+
+type feishuPostLocale struct {
+	Title   string             `json:"title,omitempty"`
+	Content [][]feishuPostNode `json:"content"`
+}
+
+type feishuMessageRequest struct {
+	ReceiveID string `json:"receive_id"`
+	MsgType   string `json:"msg_type"`
+	Content   string `json:"content"`
+}
+
+// feishuSendPost sends a rich text (post) message to the configured chat
+func feishuSendPost(profile models.Feishu, title string, paragraphs [][]feishuPostNode) error {
+	payload, err := feishuBuildPostPayload(profile.ChatID, title, paragraphs)
+	if err != nil {
+		return err
+	}
+	log.Debug().
+		Int("payload_bytes", len(payload)).
+		Int("paragraphs", len(paragraphs)).
+		Str("structure", feishuDescribePost(paragraphs)).
+		Msg("Sending Feishu post")
+	_, err = feishuPost(profile, feishuMessagePath, feishuMessageParams, payload, feishuJSONContentType)
+	return err
+}
+
+// feishuDescribePost renders a post's shape for logging. Only node types, text
+// lengths and key prefixes are recorded, so message contents stay out of the logs.
+func feishuDescribePost(paragraphs [][]feishuPostNode) string {
+	var parts []string
+	for _, paragraph := range paragraphs {
+		if len(paragraph) == 0 {
+			parts = append(parts, "blank")
+			continue
+		}
+		for _, node := range paragraph {
+			switch node.Tag {
+			case "img":
+				parts = append(parts, "img("+keyPrefix(node.ImageKey)+")")
+			case "media":
+				parts = append(parts, "media(file="+keyPrefix(node.FileKey)+" cover="+keyPrefix(node.ImageKey)+")")
+			default:
+				parts = append(parts, fmt.Sprintf("%s(%dB)", node.Tag, len(node.Text)))
+			}
+		}
+	}
+	return strings.Join(parts, " | ")
+}
+
+func keyPrefix(key string) string {
+	if key == "" {
+		return "EMPTY"
+	}
+	if len(key) > 14 {
+		return key[:14] + "…"
+	}
+	return key
+}
+
+// feishuBuildPostPayload assembles the request body for a rich text message.
+// Feishu expects `content` to be a JSON encoded string, so the rich text is
+// marshalled on its own and the outer marshal handles all escaping.
+func feishuBuildPostPayload(chatID string, title string, paragraphs [][]feishuPostNode) ([]byte, error) {
+	locale := feishuPostLocale{
+		Title:   truncateRunes(strings.TrimSpace(title), feishuMaxTitleRunes),
+		Content: paragraphs,
+	}
+	// Send both locales so the message renders regardless of client language
+	content, err := json.Marshal(map[string]feishuPostLocale{"zh_cn": locale, "en_us": locale})
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(feishuMessageRequest{
+		ReceiveID: chatID,
+		MsgType:   "post",
+		Content:   string(content),
+	})
+}
+
+// feishuTextParagraphs converts plain text into rich text paragraphs.
+// Images & videos must each occupy a paragraph of their own, so text is split per line.
+func feishuTextParagraphs(text string) [][]feishuPostNode {
+	var paragraphs [][]feishuPostNode
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		paragraphs = append(paragraphs, []feishuPostNode{{Tag: "text", Text: line}})
+	}
+	return paragraphs
+}
+
+func truncateRunes(input string, limit int) string {
+	runes := []rune(input)
+	if len(runes) <= limit {
+		return input
+	}
+	return string(runes[:limit])
+}

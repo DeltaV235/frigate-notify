@@ -493,6 +493,114 @@ alerts:
     template:
 ```
 
+### Feishu
+
+!!! note
+    Notifications are sent by a Feishu custom app. Create one in the [Feishu Open Platform](https://open.feishu.cn/app), enable the **Bot** capability, and grant it permission to upload images & files (`im:resource`) and send messages as a bot (`im:message:send_as_bot`). The bot must then be added as a member of the destination chat, otherwise sending fails with error `230002`.
+
+!!! note
+    `send_preview` and `send_clip` are sent after a review ends, which Frigate only reports over MQTT. Set `app.mode: reviews` and `frigate.mqtt.enabled: true` to use them.
+
+- **enabled** (Optional - Default: `false`)
+    - Env: `FN_ALERTS__FEISHU__ENABLED`
+    - Set to `true` to enable alerting via Feishu
+- **server** (Optional - Default: `https://open.feishu.cn`)
+    - Env: `FN_ALERTS__FEISHU__SERVER`
+    - Set to `https://open.larksuite.com` when using the international version of Lark
+- **app_id** (Required)
+    - Env: `FN_ALERTS__FEISHU__APP_ID`
+    - App ID of your Feishu custom app
+    - Required if this alerting method is enabled
+- **app_secret** (Required)
+    - Env: `FN_ALERTS__FEISHU__APP_SECRET`
+    - App secret of your Feishu custom app
+    - Required if this alerting method is enabled
+- **chat_id** (Required)
+    - Env: `FN_ALERTS__FEISHU__CHAT_ID`
+    - ID of the chat to send notifications to, starting with `oc_`
+    - The bot must be a member of this chat
+    - Required if this alerting method is enabled
+- **send_text** (Optional - Default: `false`)
+    - Env: `FN_ALERTS__FEISHU__SEND_TEXT`
+    - Set to `true` to include event details as text
+- **send_snapshot** (Optional - Default: `false`)
+    - Env: `FN_ALERTS__FEISHU__SEND_SNAPSHOT`
+    - Set to `true` to attach the event snapshot image
+- **send_preview** (Optional - Default: `false`)
+    - Env: `FN_ALERTS__FEISHU__SEND_PREVIEW`
+    - Set to `true` to send an animated preview covering the whole review, once the review ends
+    - Requires MQTT event collection
+- **send_clip** (Optional - Default: `false`)
+    - Env: `FN_ALERTS__FEISHU__SEND_CLIP`
+    - Set to `true` to send a video clip once the review ends
+    - Requires MQTT event collection
+- **clip_source** (Optional - Default: `review`)
+    - Env: `FN_ALERTS__FEISHU__CLIP_SOURCE`
+    - `review` sends the recording covering the entire review, `event` sends the clip of the first detection under it
+    - Review recordings larger than Feishu's 30 MB file limit are **split by time** into several segments, all attached to the same notification
+    - Falls back to the event clip when no part of the review recording can be sent
+- **genai_timeout** (Optional - Default: `20`)
+    - Env: `FN_ALERTS__FEISHU__GENAI_TIMEOUT`
+    - Seconds to wait for a GenAI review description before sending the review without one
+    - Frigate generates review descriptions asynchronously once a review ends, and publishes them over MQTT
+    - Set to a negative value to disable waiting entirely, for when GenAI review descriptions are not enabled in Frigate
+- **label_names** (Optional)
+    - Env: `FN_ALERTS__FEISHU__LABEL_NAMES`
+    - Optional display names for object labels, so notifications can read "person" as "人"
+    - Keyed by the Frigate label; labels without an entry are shown as-is
+    - Zone names do **not** need configuring - they are read from your Frigate config automatically
+- **gif_repeats** (Optional - Default: `1`)
+    - Env: `FN_ALERTS__FEISHU__GIF_REPEATS`
+    - Times to repeat the review preview's frames inside the uploaded GIF
+    - Some clients play an animated image only once regardless of the loop count recorded in the file. Feishu currently does this, so raising this value only increases upload size without changing what is shown.
+- **merge_window** (Optional - Default: `15`)
+    - Env: `FN_ALERTS__FEISHU__MERGE_WINDOW`
+    - Seconds to wait for other cameras covering the same area to finish their review, so their media can be sent as one notification instead of one per camera
+    - Two reviews are treated as the same event when their time windows overlap **and** they share a zone name. Zone names are read from your Frigate config's `friendly_name`, falling back to the zone's ID.
+    - Only cameras which alerted for the same event are merged. Other angles are attached through `extra_cameras` instead.
+    - A merged notification uses the GenAI description of the review which ended first, and carries every merged camera's preview GIF and recording
+    - Merging is capped at 60 seconds, and a review which never ends simply stops being waited for
+    - Set to a negative value to disable merging entirely, so every camera notifies on its own
+    - Requires MQTT event collection, since Frigate only reports reviews as ended over MQTT
+- **extra_cameras** (Optional)
+    - Env: `FN_ALERTS__FEISHU__EXTRA_CAMERAS`
+    - Other cameras whose recording is attached to review videos, covering the same period as the review
+    - These cameras do **not** need to alert on their own - this is how another angle of the same event gets attached
+    - Cameras which alerted themselves are skipped, so one recording is never attached twice
+    - Only applies when `send_clip` is enabled
+- **ignoressl** (Optional - Default: `false`)
+    - Env: `FN_ALERTS__FEISHU__IGNORESSL`
+    - Set to `true` to allow self-signed certificates
+- **title** (Optional)
+    - Env: `FN_ALERTS__FEISHU__TITLE`
+    - Optionally overrride global message title for this notification provider
+    - Title value can utilize [template variables](./templates.md#available-variables)
+- **template** (Optional)
+    - Env: `FN_ALERTS__FEISHU__TEMPLATE`
+    - Optionally specify a custom notification template
+    - For more information on template syntax, see [Alert Templates](./templates.md#alert-templates)
+
+```yaml title="Config File Snippet"
+alerts:
+  feishu:
+    enabled: false
+    server: https://open.feishu.cn
+    app_id: cli_xxxxxxxxxxxxxxxx
+    app_secret: xxxxxxxxxxxxxxxxxxxxxxxx
+    chat_id: oc_xxxxxxxxxxxxxxxx
+    send_text: true
+    send_snapshot: true
+    send_preview: true
+    send_clip: true
+    clip_source: review
+    genai_timeout: 20
+    label_names:
+      person: 人
+    gif_repeats: 1
+    title:
+    template:
+```
+
 ### Gotify
 
 - **enabled** (Optional - Default: `false`)

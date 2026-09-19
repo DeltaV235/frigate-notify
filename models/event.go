@@ -65,4 +65,11 @@ type ExtraFields struct {
 	ReviewLink          string
 	CameraName          string
 	Audio               string
+	ReviewID            string
+	ReviewSeverity      string
+
+	// Display-friendly names, used by providers which render a human summary
+	// rather than the raw Frigate identifiers
+	FriendlyLabelList string
+	FriendlyZoneList  string
 }
