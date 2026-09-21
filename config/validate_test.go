@@ -495,3 +495,180 @@ func TestValidateTemplate(t *testing.T) {
 		t.Errorf("Expected: error message, Got: %v", result)
 	}
 }
+
+func TestValidateFeishu(t *testing.T) {
+	config := Config{Alerts: models.Alerts{}}
+	config.Alerts.Feishu = make([]models.Feishu, 1)
+
+	// Test valid config
+	config.Alerts.Feishu[0].AppID = "cli_abcd"
+	config.Alerts.Feishu[0].AppSecret = "abcd"
+	config.Alerts.Feishu[0].ChatID = "oc_abcd"
+	result := config.validateFeishu(0)
+	expected := 0
+	if len(result) != expected {
+		t.Errorf("Expected: %v error(s), Got: %v", expected, result)
+	}
+
+	// Check default server value was applied
+	if config.Alerts.Feishu[0].Server != "https://open.feishu.cn" {
+		t.Errorf("Expected: https://open.feishu.cn, Got: %v", config.Alerts.Feishu[0].Server)
+	}
+
+	// Check default clip source value was applied
+	if config.Alerts.Feishu[0].ClipSource != "review" {
+		t.Errorf("Expected: review, Got: %v", config.Alerts.Feishu[0].ClipSource)
+	}
+
+	// Check default GenAI timeout value was applied
+	if config.Alerts.Feishu[0].GenAITimeout != 20 {
+		t.Errorf("Expected: 20, Got: %v", config.Alerts.Feishu[0].GenAITimeout)
+	}
+
+	// Check default merge window value was applied
+	if config.Alerts.Feishu[0].MergeWindow != 15 {
+		t.Errorf("Expected: 15, Got: %v", config.Alerts.Feishu[0].MergeWindow)
+	}
+
+	// Check default clip limit value was applied
+	if config.Alerts.Feishu[0].MaxClips != 15 {
+		t.Errorf("Expected: 15, Got: %v", config.Alerts.Feishu[0].MaxClips)
+	}
+
+	// Test missing app ID
+	config.Alerts.Feishu[0].AppID = ""
+	result = config.validateFeishu(0)
+	expected = 1
+	if len(result) != expected {
+		t.Errorf("Expected: %v error(s), Got: %v", expected, result)
+	}
+
+	// Test missing app secret
+	config.Alerts.Feishu[0].AppSecret = ""
+	result = config.validateFeishu(0)
+	expected = 2
+	if len(result) != expected {
+		t.Errorf("Expected: %v error(s), Got: %v", expected, result)
+	}
+
+	// Test missing chat ID
+	config.Alerts.Feishu[0].ChatID = ""
+	result = config.validateFeishu(0)
+	expected = 3
+	if len(result) != expected {
+		t.Errorf("Expected: %v error(s), Got: %v", expected, result)
+	}
+
+	// Test invalid clip source
+	config.Alerts.Feishu[0].ClipSource = "asdf"
+	result = config.validateFeishu(0)
+	expected = 4
+	if len(result) != expected {
+		t.Errorf("Expected: %v error(s), Got: %v", expected, result)
+	}
+
+	// Test server URL without protocol gets one added
+	config.Alerts.Feishu[0].Server = "open.larksuite.com"
+	config.validateFeishu(0)
+	if config.Alerts.Feishu[0].Server != "https://open.larksuite.com" {
+		t.Errorf("Expected: https://open.larksuite.com, Got: %v", config.Alerts.Feishu[0].Server)
+	}
+
+	// Test a negative GenAI timeout disables the wait
+	config.Alerts.Feishu[0].GenAITimeout = -1
+	config.validateFeishu(0)
+	if config.Alerts.Feishu[0].GenAITimeout != 0 {
+		t.Errorf("Expected: 0, Got: %v", config.Alerts.Feishu[0].GenAITimeout)
+	}
+}
+
+func TestValidateFeishuMergeSettings(t *testing.T) {
+	config := Config{Alerts: models.Alerts{}}
+	config.Alerts.Feishu = make([]models.Feishu, 1)
+	config.Alerts.Feishu[0].AppID = "cli_abcd"
+	config.Alerts.Feishu[0].AppSecret = "abcd"
+	config.Alerts.Feishu[0].ChatID = "oc_abcd"
+
+	// Blank & repeated extra cameras are dropped, and a camera is never its own angle
+	config.Alerts.Feishu[0].ExtraCameras = map[string][]string{
+		" cam_a ": {"cam_b", "cam_b", "", "cam_a"},
+		"":        {"cam_c"},
+	}
+	if result := config.validateFeishu(0); len(result) != 0 {
+		t.Fatalf("Expected: 0 error(s), Got: %v", result)
+	}
+	cameras := config.Alerts.Feishu[0].ExtraCameras
+	if len(cameras) != 1 {
+		t.Fatalf("Expected 1 configured camera, Got: %v", cameras)
+	}
+	if list := cameras["cam_a"]; len(list) != 1 || list[0] != "cam_b" {
+		t.Errorf("Expected only cam_b to remain, Got: %v", list)
+	}
+
+	// A negative window disables merging, and must survive validation untouched
+	config.Alerts.Feishu[0].MergeWindow = -1
+	config.validateFeishu(0)
+	if config.Alerts.Feishu[0].MergeWindow != -1 {
+		t.Errorf("Expected a negative merge window to be kept, Got: %v", config.Alerts.Feishu[0].MergeWindow)
+	}
+
+	// An over-long window is capped, so a notification cannot be held indefinitely
+	config.Alerts.Feishu[0].MergeWindow = 600
+	config.validateFeishu(0)
+	if config.Alerts.Feishu[0].MergeWindow != 60 {
+		t.Errorf("Expected the merge window to be capped at 60, Got: %v", config.Alerts.Feishu[0].MergeWindow)
+	}
+
+	// A clip limit below 1 falls back to the default
+	config.Alerts.Feishu[0].MaxClips = 0
+	config.validateFeishu(0)
+	if config.Alerts.Feishu[0].MaxClips != 15 {
+		t.Errorf("Expected: 15, Got: %v", config.Alerts.Feishu[0].MaxClips)
+	}
+}
+
+func TestValidateAlertingEnabledFeishu(t *testing.T) {
+	config := Config{Alerts: models.Alerts{}}
+	config.Alerts.Feishu = make([]models.Feishu, 1)
+
+	// No providers enabled at all
+	result := config.validateAlertingEnabled()
+	if result == "" {
+		t.Errorf("Expected: error message, Got: %v", result)
+	}
+
+	// Feishu alone is enough to satisfy the check
+	config.Alerts.Feishu[0].Enabled = true
+	result = config.validateAlertingEnabled()
+	if result != "" {
+		t.Errorf("Expected: '', Got: %v", result)
+	}
+}
+
+func TestValidateFeishuPreviewFormat(t *testing.T) {
+	config := Config{Alerts: models.Alerts{}}
+	config.Alerts.Feishu = make([]models.Feishu, 1)
+	config.Alerts.Feishu[0].AppID = "cli_abcd"
+	config.Alerts.Feishu[0].AppSecret = "abcd"
+	config.Alerts.Feishu[0].ChatID = "oc_abcd"
+
+	// An unset format keeps the preview as an animated image
+	if result := config.validateFeishu(0); len(result) != 0 {
+		t.Fatalf("Expected: 0 error(s), Got: %v", result)
+	}
+	if got := config.Alerts.Feishu[0].PreviewFormat; got != "gif" {
+		t.Errorf("Expected the preview format to default to gif, Got: %v", got)
+	}
+
+	// Asking for the video preview is accepted
+	config.Alerts.Feishu[0].PreviewFormat = "mp4"
+	if result := config.validateFeishu(0); len(result) != 0 {
+		t.Errorf("Expected: 0 error(s), Got: %v", result)
+	}
+
+	// Anything else is rejected rather than silently ignored
+	config.Alerts.Feishu[0].PreviewFormat = "webm"
+	if result := config.validateFeishu(0); len(result) == 0 {
+		t.Errorf("Expected an unsupported preview format to be reported")
+	}
+}

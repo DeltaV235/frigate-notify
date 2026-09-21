@@ -93,6 +93,17 @@ func (c *Config) Validate() []string {
 		}
 	}
 
+	// Validate Feishu
+	Internal.Status.Notifications.Feishu = make([]models.NotifierStatus, len(c.Alerts.Feishu))
+	for id, profile := range c.Alerts.Feishu {
+		Internal.Status.Notifications.Feishu[id].InitNotifStatus(id, profile.Enabled)
+		if profile.Enabled {
+			if results := c.validateFeishu(id); len(results) > 0 {
+				validationErrors = append(validationErrors, results...)
+			}
+		}
+	}
+
 	// Validate Gotify
 	Internal.Status.Notifications.Gotify = make([]models.NotifierStatus, len(c.Alerts.Gotify))
 	for id, profile := range c.Alerts.Gotify {
@@ -605,6 +616,122 @@ func (c *Config) validateDiscord(id int) []string {
 	return discordErrors
 }
 
+func (c *Config) validateFeishu(id int) []string {
+	var feishuErrors []string
+	log.Debug().Msgf("Alerting enabled for Feishu profile ID %v", id)
+	if c.Alerts.Feishu[id].AppID == "" {
+		feishuErrors = append(feishuErrors, fmt.Sprintf("No Feishu app ID specified! Profile ID %v", id))
+	}
+	if c.Alerts.Feishu[id].AppSecret == "" {
+		feishuErrors = append(feishuErrors, fmt.Sprintf("No Feishu app secret specified! Profile ID %v", id))
+	}
+	if c.Alerts.Feishu[id].ChatID == "" {
+		feishuErrors = append(feishuErrors, fmt.Sprintf("No Feishu chat ID specified! Profile ID %v", id))
+	}
+
+	// Set defaults (alert providers are slices, so app defaults cannot be applied via the config file defaults)
+	if c.Alerts.Feishu[id].Server == "" {
+		c.Alerts.Feishu[id].Server = "https://open.feishu.cn"
+	}
+	// Check if Feishu server URL contains protocol, assume HTTPS if not specified
+	if !strings.Contains(c.Alerts.Feishu[id].Server, "http://") && !strings.Contains(c.Alerts.Feishu[id].Server, "https://") {
+		log.Debug().Msgf("No protocol specified on Feishu Server. Assuming https://. If this is incorrect, please adjust the config file. Profile ID %v", id)
+		c.Alerts.Feishu[id].Server = fmt.Sprintf("https://%s", c.Alerts.Feishu[id].Server)
+	}
+	c.Alerts.Feishu[id].Server = strings.TrimSuffix(c.Alerts.Feishu[id].Server, "/")
+
+	// A negative timeout disables waiting for a GenAI review description
+	if c.Alerts.Feishu[id].GenAITimeout < 0 {
+		c.Alerts.Feishu[id].GenAITimeout = 0
+	} else if c.Alerts.Feishu[id].GenAITimeout == 0 {
+		c.Alerts.Feishu[id].GenAITimeout = 20
+	}
+
+	if c.Alerts.Feishu[id].GIFRepeats < 1 {
+		c.Alerts.Feishu[id].GIFRepeats = 1
+	}
+
+	if c.Alerts.Feishu[id].PreviewFormat == "" {
+		c.Alerts.Feishu[id].PreviewFormat = "gif"
+	}
+	if !slices.Contains([]string{"gif", "mp4"}, strings.ToLower(c.Alerts.Feishu[id].PreviewFormat)) {
+		feishuErrors = append(feishuErrors, fmt.Sprintf("Feishu preview format must be 'gif' or 'mp4'! Profile ID %v", id))
+	}
+
+	if c.Alerts.Feishu[id].ClipSource == "" {
+		c.Alerts.Feishu[id].ClipSource = "review"
+	}
+	if !slices.Contains([]string{"event", "review"}, strings.ToLower(c.Alerts.Feishu[id].ClipSource)) {
+		feishuErrors = append(feishuErrors, fmt.Sprintf("Feishu clip source must be 'event' or 'review'! Profile ID %v", id))
+	}
+
+	// A negative window disables merging, matching how genai_timeout is disabled
+	switch window := c.Alerts.Feishu[id].MergeWindow; {
+	case window == 0:
+		c.Alerts.Feishu[id].MergeWindow = 15
+	case window > 60:
+		log.Warn().Msgf("Feishu merge window is capped at 60 seconds. Profile ID %v", id)
+		c.Alerts.Feishu[id].MergeWindow = 60
+	}
+
+	// Drop blank & repeated entries, so a camera is never requested twice
+	if cameras := c.Alerts.Feishu[id].ExtraCameras; len(cameras) > 0 {
+		cleaned := make(map[string][]string, len(cameras))
+		for trigger, extras := range cameras {
+			trigger = strings.TrimSpace(trigger)
+			if trigger == "" {
+				continue
+			}
+			var list []string
+			for _, camera := range extras {
+				camera = strings.TrimSpace(camera)
+				// A camera is never an extra angle of itself
+				if camera == "" || camera == trigger || slices.Contains(list, camera) {
+					continue
+				}
+				list = append(list, camera)
+			}
+			if len(list) > 0 {
+				cleaned[trigger] = list
+			}
+		}
+		c.Alerts.Feishu[id].ExtraCameras = cleaned
+		if len(cleaned) > 0 && !c.Alerts.Feishu[id].SendClip {
+			log.Warn().Msgf("Feishu 'extra_cameras' has no effect unless 'send_clip' is enabled. Profile ID %v", id)
+		}
+	}
+
+	if c.Alerts.Feishu[id].MaxClips < 1 {
+		c.Alerts.Feishu[id].MaxClips = 15
+	}
+
+	// Warn if nothing would ever be sent
+	if !c.Alerts.Feishu[id].SendText && !c.Alerts.Feishu[id].SendSnapshot && !c.Alerts.Feishu[id].SendPreview && !c.Alerts.Feishu[id].SendClip {
+		log.Warn().Msgf("Feishu profile ID %v is enabled, but send_text, send_snapshot, send_preview & send_clip are all disabled. No notifications will be sent.", id)
+	}
+
+	// Review end media is only reachable from the reviews MQTT topic, which requires
+	// both `app.mode: reviews` and MQTT event collection
+	if c.Alerts.Feishu[id].SendPreview || c.Alerts.Feishu[id].SendClip {
+		if c.Frigate.WebAPI.Enabled {
+			log.Warn().Msgf("Feishu 'send_preview' & 'send_clip' require MQTT event collection (app.mode: reviews & frigate.mqtt.enabled). Review end media will not be sent. Profile ID %v", id)
+		} else if !strings.EqualFold(c.App.Mode, "reviews") {
+			log.Warn().Msgf("Feishu 'send_preview' & 'send_clip' require app mode 'reviews'. Review end media will not be sent. Profile ID %v", id)
+		}
+	}
+
+	// Reviews are only reported as ended over MQTT, so merging can never trigger without it
+	if c.Alerts.Feishu[id].MergeWindow > 0 && c.Frigate.WebAPI.Enabled {
+		log.Warn().Msgf("Feishu 'merge_window' requires MQTT event collection. Overlapping reviews will not be merged. Profile ID %v", id)
+	}
+
+	// Check template syntax
+	if msg := validateTemplate("Feishu", c.Alerts.Feishu[id].Template); msg != "" {
+		feishuErrors = append(feishuErrors, msg+fmt.Sprintf(" Profile ID %v", id))
+	}
+	return feishuErrors
+}
+
 func (c *Config) validateGotify(id int) []string {
 	var gotifyErrors []string
 	log.Debug().Msgf("Alerting enabled for Gotify profile ID %v", id)
@@ -829,6 +956,11 @@ func (c *Config) validateAlertingEnabled() string {
 		}
 	}
 	for _, profile := range c.Alerts.Discord {
+		if profile.Enabled {
+			return ""
+		}
+	}
+	for _, profile := range c.Alerts.Feishu {
 		if profile.Enabled {
 			return ""
 		}

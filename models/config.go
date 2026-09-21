@@ -67,6 +67,7 @@ type Alerts struct {
 	LicensePlate LicensePlate `koanf:"license_plate" json:"license_plate,omitempty" doc:"License plate recognition settings"`
 	AppriseAPI   []AppriseAPI `koanf:"apprise_api" json:"apprise_api,omitempty" doc:"Apprise API notification settings"`
 	Discord      []Discord    `koanf:"discord" json:"discord,omitempty" doc:"Discord notification settings"`
+	Feishu       []Feishu     `koanf:"feishu" json:"feishu,omitempty" doc:"Feishu / Lark notification settings"`
 	Gotify       []Gotify     `koanf:"gotify" json:"gotify,omitempty" doc:"Gotify notification settings"`
 	Matrix       []Matrix     `koanf:"matrix" json:"matrix,omitempty" doc:"Matrix notification settings"`
 	Mattermost   []Mattermost `koanf:"mattermost" json:"mattermost,omitempty" doc:"Mattermost notification settings"`
@@ -122,6 +123,12 @@ type AlertFilter struct {
 	Quiet     Quiet    `koanf:"quiet" json:"quiet,omitempty" doc:"Quiet period for this alert provider"`
 	Labels    []string `koanf:"labels" json:"labels,omitempty" doc:"List of labels that will use this alert provider"`
 	Sublabels []string `koanf:"sublabels" json:"sublabels,omitempty" doc:"List of sublabels that will use this alert provider"`
+
+	// Exclusions, applied before the allow lists above
+	BlockCameras   []string `koanf:"block_cameras" json:"block_cameras,omitempty" doc:"List of cameras that will never use this alert provider"`
+	BlockZones     []string `koanf:"block_zones" json:"block_zones,omitempty" doc:"List of zones that will never use this alert provider"`
+	BlockLabels    []string `koanf:"block_labels" json:"block_labels,omitempty" doc:"List of labels that will never use this alert provider"`
+	BlockSublabels []string `koanf:"block_sublabels" json:"block_sublabels,omitempty" doc:"List of sublabels that will never use this alert provider"`
 }
 
 type AlertCommon struct {
@@ -152,6 +159,44 @@ type Gotify struct {
 	Token       string `koanf:"token" json:"token,omitempty" doc:"Gotify app token" default:""`
 	Insecure    bool   `koanf:"ignoressl" json:"ignoressl,omitempty" doc:"Ignore TLS/SSL errors" default:"false"`
 	Priority    int    `koanf:"priority" json:"priority,omitempty" minimum:"0" maximum:"10" doc:"Gotify message priority" default:"0"`
+}
+
+type Feishu struct {
+	AlertCommon  `koanf:",squash"`
+	Server       string `koanf:"server" json:"server,omitempty" doc:"Feishu / Lark API server URL" default:"https://open.feishu.cn"`
+	AppID        string `koanf:"app_id" json:"app_id,omitempty" doc:"Feishu / Lark app ID"`
+	AppSecret    string `koanf:"app_secret" json:"app_secret,omitempty" doc:"Feishu / Lark app secret"`
+	ChatID       string `koanf:"chat_id" json:"chat_id,omitempty" doc:"Feishu / Lark chat ID to send notifications to"`
+	SendText     bool   `koanf:"send_text" json:"send_text,omitempty" enum:"true,false" doc:"Include event details text in notifications" default:"false"`
+	SendSnapshot bool   `koanf:"send_snapshot" json:"send_snapshot,omitempty" enum:"true,false" doc:"Attach event snapshot image to notifications" default:"false"`
+	SendPreview  bool   `koanf:"send_preview" json:"send_preview,omitempty" enum:"true,false" doc:"Send review preview GIF once a review ends (requires MQTT event collection)" default:"false"`
+	SendClip     bool   `koanf:"send_clip" json:"send_clip,omitempty" enum:"true,false" doc:"Send video clip once a review ends (requires MQTT event collection)" default:"false"`
+	ClipSource   string `koanf:"clip_source" json:"clip_source,omitempty" enum:"event,review" doc:"Source of the video clip sent when a review ends" default:"review"`
+	GenAITimeout int    `koanf:"genai_timeout" json:"genai_timeout,omitempty" doc:"Seconds to wait for a GenAI review description before sending without one (Set to a negative value to disable waiting)" default:"20"`
+	// Display names for object labels, so notifications can read "person" as "人".
+	// Zone names are read from Frigate automatically, this is only for labels.
+	LabelNames map[string]string `koanf:"label_names" json:"label_names,omitempty" doc:"Optional display names for object labels, keyed by Frigate label"`
+	// Some clients play an animated image only once regardless of the loop count
+	// recorded in the GIF, so the frame sequence can be repeated inside the file.
+	// Feishu currently does this, so repeating only costs upload size.
+	GIFRepeats int `koanf:"gif_repeats" json:"gif_repeats,omitempty" minimum:"1" doc:"Times to repeat the review preview frames within the uploaded GIF" default:"1"`
+	// A GIF is shown inside the message as an image, which a client may play once or
+	// not at all, while an MP4 is sent as a short video alongside the message, which
+	// every client offers to play.
+	PreviewFormat string `koanf:"preview_format" json:"preview_format,omitempty" enum:"gif,mp4" doc:"Format of the review preview: gif (animated image in the message) or mp4 (short video sent alongside)" default:"gif"`
+	// Cameras covering the same area alert separately. When their reviews overlap, waiting
+	// briefly lets their media be sent as a single notification instead of one per camera.
+	// Review end is only reported over MQTT, so this has no effect on Web API polling.
+	MergeWindow int `koanf:"merge_window" json:"merge_window,omitempty" doc:"Seconds to wait for overlapping reviews from other cameras to end, so they can be merged into one notification (Set to a negative value to disable merging)" default:"15"`
+	// Cameras listed here are not required to alert on their own - their recording of the
+	// same period is attached to the review, giving other angles of the same event.
+	// Keyed by the camera which alerted, so an alert only carries the angles belonging to
+	// it, rather than every extra camera on every alert.
+	ExtraCameras map[string][]string `koanf:"extra_cameras" json:"extra_cameras,omitempty" doc:"Cameras whose recording is attached to a review, keyed by the camera which alerted"`
+	// A long recording is split to fit Feishu's file limit, and several cameras multiply
+	// the parts, so the total sent for one review is capped.
+	MaxClips int  `koanf:"max_clips" json:"max_clips,omitempty" minimum:"1" doc:"Maximum number of video segments sent for one review" default:"15"`
+	Insecure bool `koanf:"ignoressl" json:"ignoressl,omitempty" enum:"true,false" doc:"Ignore TLS/SSL errors" default:"false"`
 }
 
 type Matrix struct {
