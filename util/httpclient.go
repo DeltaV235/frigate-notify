@@ -38,8 +38,69 @@ func setUserAgent(req *http.Request) *http.Request {
 	return req
 }
 
+// sensitiveFields are redacted from HTTP bodies before they are written to the log
+var sensitiveFields = []string{"app_secret", "tenant_access_token", "password", "token", "secret", "userkey"}
+
+// contentType returns the Content-Type of the supplied headers, if any
+func contentType(headers []map[string]string) string {
+	for _, h := range headers {
+		for k, v := range h {
+			if strings.EqualFold(k, "Content-Type") {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+// redactBody replaces the values of credential fields in a JSON body, so that
+// secrets do not end up in log files when running at trace level
+func redactBody(body []byte) []byte {
+	if !json.Valid(body) {
+		return body
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return body
+	}
+	redacted := false
+	for key := range payload {
+		for _, field := range sensitiveFields {
+			if strings.EqualFold(key, field) {
+				payload[key] = json.RawMessage(`"--secret removed--"`)
+				redacted = true
+				break
+			}
+		}
+	}
+	if !redacted {
+		return body
+	}
+	output, err := json.Marshal(payload)
+	if err != nil {
+		return body
+	}
+	return output
+}
+
+// ErrResponseTooLarge reports that a response exceeded the limit passed to HTTPGetLimited
+var ErrResponseTooLarge = errors.New("response exceeds configured size limit")
+
 // HTTPGet is a simple HTTP client function to return page body
 func HTTPGet(url string, insecure bool, params string, headers ...map[string]string) ([]byte, error) {
+	return httpGet(url, insecure, params, 0, headers...)
+}
+
+// HTTPGetLimited is HTTPGet, refusing to read more than maxBytes into memory.
+//
+// Frigate streams generated clips as it produces them, so neither a HEAD request
+// nor a Range request can report the size up front - the only way to bound memory
+// is to stop reading. Callers get ErrResponseTooLarge when the limit is hit.
+func HTTPGetLimited(url string, insecure bool, params string, maxBytes int64, headers ...map[string]string) ([]byte, error) {
+	return httpGet(url, insecure, params, maxBytes, headers...)
+}
+
+func httpGet(url string, insecure bool, params string, maxBytes int64, headers ...map[string]string) ([]byte, error) {
 	// Append HTTP params if any
 	if len(params) > 0 {
 		url = url + params
@@ -110,14 +171,32 @@ func HTTPGet(url string, insecure bool, params string, headers ...map[string]str
 	}
 	defer response.Body.Close()
 
-	// Read response body
-	body, err := io.ReadAll(response.Body)
+	// Read response body, stopping once the caller's limit is passed
+	// One extra byte is read so an oversized response can be told apart from one
+	// which merely happens to be exactly at the limit
+	reader := io.Reader(response.Body)
+	if maxBytes > 0 {
+		reader = io.LimitReader(response.Body, maxBytes+1)
+	}
+	body, err := io.ReadAll(reader)
 	if err != nil {
 		return nil, err
 	}
+	if maxBytes > 0 && int64(len(body)) > maxBytes {
+		log.Debug().
+			Str("url", url).
+			Int64("max_bytes", maxBytes).
+			Msg("Response exceeded the size limit, stopped reading")
+		return nil, ErrResponseTooLarge
+	}
 
-	// Skip logging contents of snapshot image
-	if strings.Contains(url, "snapshot.jpg") {
+	// Skip logging contents of media responses
+	// Some endpoints (ex. review previews & clips) cannot be told apart by URL alone,
+	// so fall back to the response content type
+	contentType := response.Header.Get("Content-Type")
+	if strings.Contains(url, "snapshot.jpg") ||
+		strings.HasPrefix(contentType, "image/") ||
+		strings.HasPrefix(contentType, "video/") {
 		log.Trace().
 			Int64("content_length", response.ContentLength).
 			Int("status_code", response.StatusCode).
@@ -125,7 +204,7 @@ func HTTPGet(url string, insecure bool, params string, headers ...map[string]str
 	} else {
 		if json.Valid(body) {
 			log.Trace().
-				RawJSON("body", body).
+				RawJSON("body", redactBody(body)).
 				Int("status_code", response.StatusCode).
 				Msg("HTTP Response")
 		} else {
@@ -199,7 +278,15 @@ func HTTPPost(url string, insecure bool, payload []byte, params string, headers 
 			log.Trace().
 				Str("url", url).
 				Interface("headers", logheaders).
-				RawJSON("body", payload).
+				RawJSON("body", redactBody(payload)).
+				Bool("insecure", insecure).
+				Msg("HTTP POST")
+		} else if strings.HasPrefix(contentType(headers), "multipart/") {
+			// Uploads can be tens of MB - log the size rather than the contents
+			log.Trace().
+				Str("url", url).
+				Interface("headers", logheaders).
+				Int("content_length", len(payload)).
 				Bool("insecure", insecure).
 				Msg("HTTP POST")
 		} else {
@@ -233,6 +320,10 @@ func HTTPPost(url string, insecure bool, payload []byte, params string, headers 
 		}
 	}
 
+	// A configured retry limit above the loop bound exits without a response
+	if response == nil {
+		return nil, errors.New("HTTP request failed, retry limit exceeds max attempts")
+	}
 	defer response.Body.Close()
 
 	// Read response body
@@ -242,7 +333,7 @@ func HTTPPost(url string, insecure bool, payload []byte, params string, headers 
 	}
 
 	log.Trace().
-		RawJSON("body", body).
+		RawJSON("body", redactBody(body)).
 		Int("status_code", response.StatusCode).
 		Msg("HTTP Response")
 
