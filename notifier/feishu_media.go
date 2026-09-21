@@ -25,12 +25,22 @@ const (
 	feishuMaxClipSplitDepth = 4
 )
 
-// getReviewPreview downloads the animated preview covering a whole review.
+// getReviewPreview downloads the preview covering a whole review, either as an
+// animated image or as a short video.
 // Note the endpoint has no `.gif` suffix - the format is selected by query parameter.
-func getReviewPreview(reviewID string) ([]byte, error) {
+func getReviewPreview(reviewID string, format string) ([]byte, error) {
+	if format == "" {
+		format = "gif"
+	}
 	url := config.ConfigData.Frigate.Server + "/api/review/" + reviewID + "/preview" +
-		util.BuildHTTPParams(map[string]string{"format": "gif"})
-	return getReviewMedia(url, "preview", reviewID, feishuMaxImageBytes)
+		util.BuildHTTPParams(map[string]string{"format": format})
+	// A video preview is uploaded as a file rather than an image, so it is bounded
+	// by the larger limit
+	limit := int64(feishuMaxImageBytes)
+	if format == "mp4" {
+		limit = feishuMaxFileBytes
+	}
+	return getReviewMedia(url, "preview", reviewID, limit)
 }
 
 // getCameraClip downloads the recording covering an explicit time window.
@@ -198,6 +208,7 @@ type feishuReviewMedia struct {
 type feishuAppMedia struct {
 	mu       sync.Mutex
 	gif      map[string]feishuImageEntry
+	preview  map[string]feishuImageEntry
 	cover    map[string]feishuImageEntry
 	clips    map[feishuClipRequest][]feishuClip
 	segCover map[string]string
@@ -215,6 +226,7 @@ func (m *feishuReviewMedia) forApp(profile models.Feishu) *feishuAppMedia {
 	if !ok {
 		app = &feishuAppMedia{
 			gif:      make(map[string]feishuImageEntry),
+			preview:  make(map[string]feishuImageEntry),
 			cover:    make(map[string]feishuImageEntry),
 			clips:    make(map[feishuClipRequest][]feishuClip),
 			segCover: make(map[string]string),
@@ -235,7 +247,7 @@ func (m *feishuReviewMedia) previewKey(profile models.Feishu, reviewID string) s
 
 	// The entry is only marked built once the upload succeeds, so a transient failure
 	// on one profile does not stop the others from trying
-	image, err := getReviewPreview(reviewID)
+	image, err := getReviewPreview(reviewID, "gif")
 	if err != nil || len(image) == 0 {
 		log.Debug().
 			Str("review_id", reviewID).
@@ -271,6 +283,50 @@ func (m *feishuReviewMedia) previewKey(profile models.Feishu, reviewID string) s
 	}
 	app.gif[reviewID] = feishuImageEntry{built: true, key: key}
 	return key
+}
+
+// previewClip downloads the review preview as a short video and uploads it, for
+// profiles which would rather send something the client always offers to play than
+// an animation it may show only once. The preview covers the whole review at speed,
+// so no duration is sent and the file reports its own.
+func (m *feishuReviewMedia) previewClip(profile models.Feishu, review models.Review) (feishuClip, bool) {
+	clip := feishuClip{camera: review.Camera, startTime: review.StartTime}
+
+	app := m.forApp(profile)
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if entry, ok := app.preview[review.ID]; ok && entry.built {
+		clip.fileKey = entry.key
+		return clip, true
+	}
+
+	video, err := getReviewPreview(review.ID, "mp4")
+	if err != nil || len(video) == 0 {
+		log.Debug().
+			Str("review_id", review.ID).
+			Msg("No review preview video available")
+		return feishuClip{}, false
+	}
+	// The preview comes from the same recording as the clips, so a camera whose
+	// clock misbehaves can leave it with a timeline of its own
+	video = normalizeClipTimeline(video, 0)
+
+	key, err := feishuUploadFile(profile, review.ID+".mp4", video, 0)
+	if err != nil {
+		log.Warn().
+			Str("review_id", review.ID).
+			Err(err).
+			Msg("Unable to upload review preview video to Feishu")
+		return feishuClip{}, false
+	}
+	log.Debug().
+		Str("review_id", review.ID).
+		Int("bytes", len(video)).
+		Msg("Uploaded review preview video to Feishu")
+
+	app.preview[review.ID] = feishuImageEntry{built: true, key: key}
+	clip.fileKey = key
+	return clip, true
 }
 
 // cleanSnapshotKey returns the image key of a bounding-box-free snapshot from the
@@ -390,6 +446,9 @@ func collectCameraClipSegments(profile models.Feishu, camera string, start float
 
 		clip, err := getCameraClip(camera, start, end)
 		if err == nil && len(clip) > 0 {
+			// Cameras with an unreliable clock hand Frigate a timeline which does not
+			// match the recording, so a segment is repaired before it is sent
+			clip = normalizeClipTimeline(clip, end-start)
 			// A segment's own length is known exactly, so the client reports it correctly
 			duration := int((end - start) * 1000)
 			key, uploadErr := feishuUploadFile(profile,
@@ -460,6 +519,10 @@ func collectEventClip(profile models.Feishu, review models.Review) []feishuClip 
 			Msg("No clip could be sent for this review, sending preview only")
 		return nil
 	}
+
+	// The clip's own length is not known here, so its timeline is only made
+	// contiguous - there is no window to scale it against
+	clip = normalizeClipTimeline(clip, 0)
 
 	// The event clip's own length is not known here, so no duration is sent.
 	// Passing the review's duration makes the client report a length the video

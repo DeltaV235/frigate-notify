@@ -180,6 +180,10 @@ type Feishu struct {
 	// recorded in the GIF, so the frame sequence can be repeated inside the file.
 	// Feishu currently does this, so repeating only costs upload size.
 	GIFRepeats int `koanf:"gif_repeats" json:"gif_repeats,omitempty" minimum:"1" doc:"Times to repeat the review preview frames within the uploaded GIF" default:"1"`
+	// A GIF is shown inside the message as an image, which a client may play once or
+	// not at all, while an MP4 is sent as a short video alongside the message, which
+	// every client offers to play.
+	PreviewFormat string `koanf:"preview_format" json:"preview_format,omitempty" enum:"gif,mp4" doc:"Format of the review preview: gif (animated image in the message) or mp4 (short video sent alongside)" default:"gif"`
 	// Cameras covering the same area alert separately. When their reviews overlap, waiting
 	// briefly lets their media be sent as a single notification instead of one per camera.
 	// Review end is only reported over MQTT, so this has no effect on Web API polling.

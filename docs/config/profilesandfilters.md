@@ -84,9 +84,9 @@ alerts:
           - driveway
         labels:
           - car
+          - person
         block_sublabels:
           - delivery_person
-          - person
         sublabels:
         cameras:
           - camera_one

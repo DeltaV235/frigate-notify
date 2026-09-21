@@ -651,6 +651,13 @@ func (c *Config) validateFeishu(id int) []string {
 		c.Alerts.Feishu[id].GIFRepeats = 1
 	}
 
+	if c.Alerts.Feishu[id].PreviewFormat == "" {
+		c.Alerts.Feishu[id].PreviewFormat = "gif"
+	}
+	if !slices.Contains([]string{"gif", "mp4"}, strings.ToLower(c.Alerts.Feishu[id].PreviewFormat)) {
+		feishuErrors = append(feishuErrors, fmt.Sprintf("Feishu preview format must be 'gif' or 'mp4'! Profile ID %v", id))
+	}
+
 	if c.Alerts.Feishu[id].ClipSource == "" {
 		c.Alerts.Feishu[id].ClipSource = "review"
 	}

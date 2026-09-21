@@ -408,8 +408,15 @@ func feishuSendReviews(reviews []models.Review) {
 
 		// Every camera in the notification contributes its own preview
 		var gifKeys []string
+		var previewClips []feishuClip
 		if profile.SendPreview {
 			for _, review := range members {
+				if strings.EqualFold(profile.PreviewFormat, "mp4") {
+					if clip, ok := media.previewClip(profile, review); ok {
+						previewClips = append(previewClips, clip)
+					}
+					continue
+				}
 				if key := media.previewKey(profile, review.ID); key != "" {
 					gifKeys = append(gifKeys, key)
 				}
@@ -447,6 +454,19 @@ func feishuSendReviews(reviews []models.Review) {
 						clipKeys[i].camera, clipKeys[i].startTime)
 				}
 			}
+		}
+		// Preview videos ride along after the recordings they cover, so the clip of
+		// the event itself stays the one attached to the message
+		for i := range previewClips {
+			previewClips[i].coverKey = media.segmentCoverKeyFor(profile,
+				previewClips[i].camera, previewClips[i].startTime)
+		}
+		clipKeys = append(clipKeys, previewClips...)
+		if len(clipKeys) > limit {
+			clipKeys = clipKeys[:limit]
+		}
+		if coverKey == "" && len(clipKeys) > 0 {
+			coverKey = clipKeys[0].coverKey
 		}
 		if coverKey == "" && len(gifKeys) > 0 {
 			coverKey = gifKeys[0]

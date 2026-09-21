@@ -644,3 +644,31 @@ func TestValidateAlertingEnabledFeishu(t *testing.T) {
 		t.Errorf("Expected: '', Got: %v", result)
 	}
 }
+
+func TestValidateFeishuPreviewFormat(t *testing.T) {
+	config := Config{Alerts: models.Alerts{}}
+	config.Alerts.Feishu = make([]models.Feishu, 1)
+	config.Alerts.Feishu[0].AppID = "cli_abcd"
+	config.Alerts.Feishu[0].AppSecret = "abcd"
+	config.Alerts.Feishu[0].ChatID = "oc_abcd"
+
+	// An unset format keeps the preview as an animated image
+	if result := config.validateFeishu(0); len(result) != 0 {
+		t.Fatalf("Expected: 0 error(s), Got: %v", result)
+	}
+	if got := config.Alerts.Feishu[0].PreviewFormat; got != "gif" {
+		t.Errorf("Expected the preview format to default to gif, Got: %v", got)
+	}
+
+	// Asking for the video preview is accepted
+	config.Alerts.Feishu[0].PreviewFormat = "mp4"
+	if result := config.validateFeishu(0); len(result) != 0 {
+		t.Errorf("Expected: 0 error(s), Got: %v", result)
+	}
+
+	// Anything else is rejected rather than silently ignored
+	config.Alerts.Feishu[0].PreviewFormat = "webm"
+	if result := config.validateFeishu(0); len(result) == 0 {
+		t.Errorf("Expected an unsupported preview format to be reported")
+	}
+}
