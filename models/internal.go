@@ -28,6 +28,7 @@ type Notifiers struct {
 	Enabled    bool             `json:"enabled" example:"true" doc:"State of whether Frigate-Notify is enabled for notifications"`
 	AppriseAPI []NotifierStatus `json:"apprise_api" doc:"Status of Apprise API notifications"`
 	Discord    []NotifierStatus `json:"discord" doc:"Status of Discord notifications"`
+	Feishu     []NotifierStatus `json:"feishu" doc:"Status of Feishu / Lark notifications"`
 	Gotify     []NotifierStatus `json:"gotify" doc:"Status of Gotify notifications"`
 	Matrix     []NotifierStatus `json:"matrix" doc:"Status of Matrix notifications"`
 	Mattermost []NotifierStatus `json:"mattermost" doc:"Status of Mattermost notifications"`

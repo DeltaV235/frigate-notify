@@ -20,6 +20,7 @@ Frigate-Notify is a simple app designed to send notifications from [Frigate](htt
 ### Notification Methods
 
 - Discord
+- Feishu / Lark
 - Gotify
 - Matrix
 - Mattermost

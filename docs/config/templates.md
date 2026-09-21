@@ -6,7 +6,10 @@ Frigate-Notify allows for certain configuration values to be customized using [G
 
 Custom message templates can be defined by configuring the `template` section of any notification provider.
 
-By default, Frigate-Notify includes a few templates that it uses for building notification messages: [HTML](https://github.com/0x2142/frigate-notify/blob/main/templates/html.template), [Plaintext](https://github.com/0x2142/frigate-notify/blob/main/templates/plaintext.template), [Markdown](https://github.com/0x2142/frigate-notify/blob/main/templates/markdown.template), and [JSON](https://github.com/0x2142/frigate-notify/blob/main/templates/json.template). All of these are the same message contents, but formatted differently for different notification providers. As you define your own custom templates, it may be helpful to reference these.
+By default, Frigate-Notify includes a few templates that it uses for building notification messages: [HTML](https://github.com/0x2142/frigate-notify/blob/main/templates/html.template), [Plaintext](https://github.com/0x2142/frigate-notify/blob/main/templates/plaintext.template), [Markdown](https://github.com/0x2142/frigate-notify/blob/main/templates/markdown.template), and [Feishu](https://github.com/0x2142/frigate-notify/blob/main/templates/feishu.template). All of these are the same message contents, but formatted differently for different notification providers. As you define your own custom templates, it may be helpful to reference these.
+
+!!! note
+    Each built-in template is also available as a keyword for the `template` setting: `html`, `plaintext`, `markdown`, and `feishu`. The Feishu template is used by the Feishu provider by default, since Feishu renders messages as rich text rather than plain text.
 
 !!! note
     Each notification provider has it's own supported/unsupported formats, so be sure to check before defining a custom template.
@@ -106,6 +109,8 @@ The list below doesn't contain every possible variable, just a few of the most c
 | .Extra.PublicURL       | Frigate Public URL as specified under `frigate > public_url`                                                             |
 | .Extra.EventLink       | Link directly to an event clip |
 | .Extra.ReviewLink      | Link directly to a review item, if MQTT `mode` is `reviews` |
+| .Extra.ReviewID        | ID of the review item this event belongs to, if MQTT `mode` is `reviews` |
+| .Extra.ReviewSeverity  | Severity of the review item: `alert`, `detection` or `significant_motion` |
 
 ## Environment variables
 
