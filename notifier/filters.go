@@ -21,6 +21,39 @@ func firstMatch(values []string, blockList []string) string {
 	return ""
 }
 
+// checkReviewBlockFilters applies a Feishu profile's exclusions to the final
+// review data. A merged notification is dropped if any member matches.
+func checkReviewBlockFilters(reviews []models.Review, filters models.AlertFilter, provider notifMeta) bool {
+	var cameras, zones, labels, sublabels []string
+	for _, review := range reviews {
+		cameras = append(cameras, review.Camera)
+		zones = append(zones, review.Data.Zones...)
+		labels = append(labels, review.Data.Objects...)
+		sublabels = append(sublabels, review.Data.SubLabels...)
+	}
+
+	for _, rule := range []struct {
+		kind   string
+		values []string
+		block  []string
+	}{
+		{"camera", cameras, filters.BlockCameras},
+		{"zone", zones, filters.BlockZones},
+		{"label", labels, filters.BlockLabels},
+		{"sublabel", sublabels, filters.BlockSublabels},
+	} {
+		if blocked := firstMatch(rule.values, rule.block); blocked != "" {
+			log.Debug().
+				Str("provider", provider.name).
+				Int("provider_id", provider.index).
+				Str(rule.kind, blocked).
+				Msg("Review notification dropped - Value is on the block list")
+			return false
+		}
+	}
+	return true
+}
+
 // checkAlertFilters will determine which notification provider is able to send this alert
 func checkAlertFilters(events []models.Event, filters models.AlertFilter, provider notifMeta) bool {
 	log.Trace().

@@ -404,6 +404,9 @@ func feishuSendReviews(reviews []models.Review) {
 			continue
 		}
 		members := grouped[target]
+		if !checkReviewBlockFilters(members, profile.Filters, notifMeta{name: "feishu", index: id}) {
+			continue
+		}
 		event := feishuEnrichReviewEvent(feishuEventFromReviews(members, links), profile, members)
 
 		// Every camera in the notification contributes its own preview

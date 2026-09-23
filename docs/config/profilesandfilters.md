@@ -71,6 +71,8 @@ Each of the lists above is an allow list - an event is sent when it matches at l
 !!!info
     Block filters are applied **before** the allow lists, so a blocked value always wins. A block list on its own is enough to drop notifications - no allow list is required.
 
+    For Feishu review-end notifications, block filters are checked again against the final review's camera, zones, objects, and sublabels. If any review in a merged notification matches a block filter, that profile skips the entire review-end notification.
+
 Example below uses Ntfy to demonstrate configuring filters - but this works with any alert provider:
 
 ```yaml title="Config File Snippet"

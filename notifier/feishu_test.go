@@ -706,6 +706,37 @@ func TestCheckAlertFiltersBlockLists(t *testing.T) {
 	}
 }
 
+func TestCheckReviewBlockFilters(t *testing.T) {
+	first := testReview("first", "front_door", []string{"driveway"}, 100, 130)
+	first.Data.Objects = []string{"person"}
+	first.Data.SubLabels = []string{"resident"}
+	second := testReview("second", "garage", []string{"garage_zone"}, 105, 135)
+	second.Data.Objects = []string{"car"}
+	second.Data.SubLabels = []string{"delivery_person"}
+	reviews := []models.Review{first, second}
+	provider := notifMeta{name: "feishu", index: 0}
+
+	for _, tc := range []struct {
+		name    string
+		filters models.AlertFilter
+		want    bool
+	}{
+		{"no block", models.AlertFilter{}, true},
+		{"unmatched block", models.AlertFilter{BlockZones: []string{"backyard"}}, true},
+		{"blocked camera", models.AlertFilter{BlockCameras: []string{"garage"}}, false},
+		{"blocked zone", models.AlertFilter{BlockZones: []string{"garage_zone"}}, false},
+		{"blocked label", models.AlertFilter{BlockLabels: []string{"car"}}, false},
+		{"blocked sublabel", models.AlertFilter{BlockSublabels: []string{"delivery_person"}}, false},
+		{"block wins over allow", models.AlertFilter{Zones: []string{"garage_zone"}, BlockZones: []string{"garage_zone"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := checkReviewBlockFilters(reviews, tc.filters, provider); got != tc.want {
+				t.Errorf("checkReviewBlockFilters() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestFeishuWindowUsable(t *testing.T) {
 	start := float64(1789743086)
 	now := float64(time.Now().Unix())
