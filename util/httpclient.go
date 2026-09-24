@@ -231,12 +231,19 @@ func HTTPPost(url string, insecure bool, payload []byte, params string, headers 
 	}
 
 	// New HTTP Client
-	client := http.Client{Timeout: time.Duration(HTTPTimeout) * time.Second}
+	client := http.Client{Timeout: time.Duration(HTTPTimeout) * time.Second, Jar: cookies}
 
 	// Ignore SSL verification if set
 	if insecure {
 		client.Transport = &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	}
+	// Frigate's export API uses the same login cookie as its read APIs. Keeping
+	// this conditional on the configured server leaves third-party POSTs alone.
+	if strings.HasPrefix(url, FrigateServer) && AuthEnabled {
+		if err := checkFrigateAuth(); err != nil {
+			return nil, err
+		}
 	}
 
 	var response *http.Response

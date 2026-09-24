@@ -597,26 +597,56 @@ alerts:
     - Env: `FN_ALERTS__FEISHU__TEMPLATE`
     - Optionally specify a custom notification template
     - For more information on template syntax, see [Alert Templates](./templates.md#alert-templates)
+- **latitude**, **longitude** (Optional)
+    - Shared coordinates for the profile's timelapse tasks; required when a task's trigger or period uses sunrise/sunset
+    - The container's local timezone (`TZ`) determines local trigger times and daylight-saving rules
+- **timelapses** (Optional)
+    - A list of daily exports sent to this Feishu profile's chat
+    - Each task requires `camera`, `trigger` (`sunrise`, `sunset`, or `HH:MM`), and `period` (`sunrise_sunset`, `sunset_sunrise`, or `custom`)
+    - For `period: custom`, set `start` and `end` in local `HH:MM`; an end time not later than start is treated as the next day
+    - If the trigger is before the requested range ends, sending waits until the range is complete
+    - `title` is optional and supports `.CameraName`, `.Camera`, and `.Date`; by default it uses the camera name and range date
+    - `collection` optionally names a Frigate export case. The case is created if missing; an empty value (the default) leaves the export in Uncategorized Exports. Assignment happens after download because some Frigate versions cannot read an assigned export through the single-export API.
+    - `delete_policy` is `after_send` (default), `never`, or `rolling`. `after_send` deletes the final export only after Feishu confirms the message; a failed send leaves it in Frigate. `never` retains the final export. `rolling` retains it until its age exceeds `retention_days`, which is required and can be fractional (for example, `0.5` for 12 hours). Cleanup runs about hourly, including after restart, and only matches exports created by the same timelapse task. Intermediate failed or oversized encoding attempts are deleted regardless of policy.
+    - Frigate must record and retain footage for the selected range, support its custom export and collection APIs, and use an admin account so custom FFmpeg export, case assignment, and export cleanup are allowed
+    - `duration_seconds` sets the target output duration (default: 60, allowed: 1–600). If the selected recording window is shorter, the output is not slowed down to extend it. Missing recording segments can also make the result shorter than the target.
+    - `fps` defaults to 15 (allowed: 1–60). Omit `height` to preserve the camera's recording stream resolution; set an even `height` from 144 to 2160 to scale while preserving aspect ratio.
+    - `encoder` defaults to `auto`: try NVIDIA CUDA decoding and `h264_nvenc`, then start a separate software `libx264` export if GPU encoding fails. `gpu` uses GPU only and reports failure if unavailable. `cpu` uses software encoding only. The app targets about 24 MiB, retries at lower bitrates, and refuses oversized files rather than splitting them. NVIDIA requires a working Frigate GPU passthrough and compatible FFmpeg.
+    - `frame_sampling` defaults to `auto`: when each output frame represents at least 20 seconds of source footage, pass `-skip_frame nokey` as an FFmpeg input argument so only keyframes are decoded. `keyframes` always uses that setting; `full` always decodes all frames. Keyframe spacing depends on the camera, so short ranges or unusually sparse keyframes may produce repeated frames. This still scans the recording segments; it does not seek directly to every output sample.
+    - The video cover is a snapshot from the midpoint of the requested recording range. The snapshot is uploaded as the Feishu video's `image_key`; if it is unavailable, the task fails before starting the export and retries on the next scheduled attempt.
+    - These encoding settings are sent with each custom export; no Frigate global timelapse encoding parameters are required. Frigate recording must be enabled for the camera and the selected range must still be retained.
+    - Completion dates are saved to `/app/log/feishu-timelapse-state.json`; mount `/app/log` to persistent storage to preserve catch-up state across container recreation. Override the path with `FN_TIMELAPSE_STATE_FILE`
 
 ```yaml title="Config File Snippet"
 alerts:
   feishu:
-    enabled: false
-    server: https://open.feishu.cn
-    app_id: cli_xxxxxxxxxxxxxxxx
-    app_secret: xxxxxxxxxxxxxxxxxxxxxxxx
-    chat_id: oc_xxxxxxxxxxxxxxxx
-    send_text: true
-    send_snapshot: true
-    send_preview: true
-    send_clip: true
-    clip_source: review
-    genai_timeout: 20
-    label_names:
-      person: 人
-    gif_repeats: 1
-    title:
-    template:
+    - enabled: true
+      server: https://open.feishu.cn
+      app_id: cli_xxxxxxxxxxxxxxxx
+      app_secret: xxxxxxxxxxxxxxxxxxxxxxxx
+      chat_id: oc_xxxxxxxxxxxxxxxx
+      # These event-notification switches can remain false for timelapse-only use.
+      send_text: false
+      send_snapshot: false
+      send_preview: false
+      send_clip: false
+      latitude: 37.7749
+      longitude: -122.4194
+      timelapses:
+        - camera: garden
+          trigger: sunset                 # sunrise, sunset, or a local HH:MM time
+          period: sunrise_sunset          # sunrise_sunset, sunset_sunrise, or custom
+          # start: "08:00"                # Required only for period: custom
+          # end: "17:00"                  # Required only for period: custom
+          title: "{{ .CameraName }} 每日延时摄影 {{ .Date }}"
+          collection: 每日延时摄影           # Omit for Uncategorized Exports
+          delete_policy: rolling          # after_send (default), never, or rolling
+          retention_days: 7               # Required only for rolling; 0.5 = 12 hours
+          duration_seconds: 60            # Target length; default 60, allowed 1-600
+          fps: 15                         # Default 15, allowed 1-60
+          # height: 1080                  # Omit to keep the recording's native resolution
+          encoder: auto                   # gpu only, cpu only, or auto GPU then CPU
+          frame_sampling: auto            # auto, keyframes, or full
 ```
 
 ### Gotify

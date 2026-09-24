@@ -27,6 +27,7 @@ var jsonlog, jsonlogenv bool
 var nocolor, nocolorenv bool
 var configFile string
 var logLevel string
+var timelapseOnceCamera, timelapseOnceDate string
 
 //go:embed templates/*
 var NotifTemplates embed.FS
@@ -40,6 +41,8 @@ func main() {
 	flag.StringVar(&logLevel, "loglevel", "", "Set logging level")
 	flag.BoolVar(&jsonlog, "jsonlog", false, "Enable JSON logging")
 	flag.BoolVar(&nocolor, "nocolor", false, "Disable color on console logging")
+	flag.StringVar(&timelapseOnceCamera, "timelapse-once-camera", "", "Send one configured Feishu timelapse for this camera, then exit")
+	flag.StringVar(&timelapseOnceDate, "timelapse-once-date", "", "Local recording date (YYYY-MM-DD) for a one-time timelapse send")
 	flag.Parse()
 
 	// Set up logging
@@ -108,6 +111,12 @@ func main() {
 	config.Load()
 
 	notifier.TemplateFiles = NotifTemplates
+	if timelapseOnceCamera != "" || timelapseOnceDate != "" {
+		if err := notifier.RunFeishuTimelapseOnce(timelapseOnceCamera, timelapseOnceDate); err != nil {
+			log.Fatal().Err(err).Msg("One-time Feishu timelapse failed")
+		}
+		return
+	}
 
 	// Set up monitor
 	if config.ConfigData.Monitor.Enabled {
@@ -135,6 +144,7 @@ func main() {
 	// Set up Feishu review state cache
 	notifier.InitFeishuCache()
 	defer notifier.CloseFeishuCache()
+	notifier.StartFeishuTimelapseScheduler()
 
 	// Start API server if enabled
 	if config.ConfigData.App.API.Enabled {

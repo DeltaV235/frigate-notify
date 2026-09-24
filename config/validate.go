@@ -1,11 +1,14 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"html/template"
+	"math"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/0x2142/frigate-notify/models"
 	"github.com/0x2142/frigate-notify/util"
@@ -97,6 +100,9 @@ func (c *Config) Validate() []string {
 	Internal.Status.Notifications.Feishu = make([]models.NotifierStatus, len(c.Alerts.Feishu))
 	for id, profile := range c.Alerts.Feishu {
 		Internal.Status.Notifications.Feishu[id].InitNotifStatus(id, profile.Enabled)
+		if results := c.validateFeishuTimelapses(id); len(results) > 0 {
+			validationErrors = append(validationErrors, results...)
+		}
 		if profile.Enabled {
 			if results := c.validateFeishu(id); len(results) > 0 {
 				validationErrors = append(validationErrors, results...)
@@ -215,6 +221,174 @@ func (c *Config) Validate() []string {
 		}
 	}
 	return validationErrors
+}
+
+func (c *Config) validateFeishuTimelapses(id int) []string {
+	errs := c.validateFeishuTimelapseFields(id)
+	if len(errs) > 0 {
+		return errs
+	}
+	profile := &c.Alerts.Feishu[id]
+	if len(profile.Timelapses) == 0 {
+		return nil
+	}
+
+	// Camera names are validated against Frigate's active config, so typos fail at
+	// startup instead of producing a daily export error.
+	response, err := util.HTTPGet(c.Frigate.Server+"/api/config", c.Frigate.Insecure, "", c.Frigate.Headers...)
+	if err != nil {
+		return []string{fmt.Sprintf("Unable to validate Feishu timelapse cameras for profile %v: %v", id, err)}
+	}
+	var frigateConfig struct {
+		Cameras map[string]json.RawMessage `json:"cameras"`
+	}
+	if err := json.Unmarshal(response, &frigateConfig); err != nil {
+		return []string{fmt.Sprintf("Unable to parse Frigate camera config for Feishu timelapses, profile %v: %v", id, err)}
+	}
+	return validateFeishuTimelapseCameras(id, profile, frigateConfig.Cameras)
+}
+
+func (c *Config) validateFeishuTimelapseFields(id int) []string {
+	profile := &c.Alerts.Feishu[id]
+	if len(profile.Timelapses) == 0 {
+		return nil
+	}
+
+	var errs []string
+	needsSolar := false
+	seen := make(map[string]bool, len(profile.Timelapses))
+	for taskID := range profile.Timelapses {
+		task := &profile.Timelapses[taskID]
+		task.Camera = strings.TrimSpace(task.Camera)
+		task.Trigger = strings.ToLower(strings.TrimSpace(task.Trigger))
+		task.Period = strings.ToLower(strings.TrimSpace(task.Period))
+		task.Start = strings.TrimSpace(task.Start)
+		task.End = strings.TrimSpace(task.End)
+		task.Collection = strings.TrimSpace(task.Collection)
+		task.DeletePolicy = strings.ToLower(strings.TrimSpace(task.DeletePolicy))
+		if task.DeletePolicy == "" {
+			task.DeletePolicy = "after_send"
+		}
+		task.Encoder = strings.ToLower(strings.TrimSpace(task.Encoder))
+		if task.Encoder == "" {
+			task.Encoder = "auto"
+		}
+		task.FrameSampling = strings.ToLower(strings.TrimSpace(task.FrameSampling))
+		if task.FrameSampling == "" {
+			task.FrameSampling = "auto"
+		}
+		if task.FPS == 0 {
+			task.FPS = 15
+		}
+		if task.DurationSeconds == 0 {
+			task.DurationSeconds = 60
+		}
+		prefix := fmt.Sprintf("Feishu timelapses task %v, profile %v", taskID, id)
+
+		if task.Camera == "" {
+			errs = append(errs, prefix+": camera is required")
+		}
+		switch task.Trigger {
+		case "sunrise", "sunset":
+			needsSolar = true
+		default:
+			if !validTimelapseClock(task.Trigger) {
+				errs = append(errs, prefix+": trigger must be sunrise, sunset, or a valid HH:MM time")
+			}
+		}
+		switch task.Period {
+		case "sunrise_sunset", "sunset_sunrise":
+			needsSolar = true
+		case "custom":
+			if !validTimelapseClock(task.Start) {
+				errs = append(errs, prefix+": custom start must be a valid HH:MM time")
+			}
+			if !validTimelapseClock(task.End) {
+				errs = append(errs, prefix+": custom end must be a valid HH:MM time")
+			}
+		default:
+			errs = append(errs, prefix+": period must be sunrise_sunset, sunset_sunrise, or custom")
+		}
+		if task.Period != "custom" && (task.Start != "" || task.End != "") {
+			errs = append(errs, prefix+": start and end are only valid for period custom")
+		}
+		if task.Title != "" {
+			if _, err := template.New("timelapse-title").Parse(task.Title); err != nil {
+				errs = append(errs, prefix+": invalid title template: "+err.Error())
+			}
+		}
+		if utf8.RuneCountInString(task.Collection) > 100 {
+			errs = append(errs, prefix+": collection must be at most 100 characters")
+		}
+		switch task.DeletePolicy {
+		case "after_send", "never":
+			if task.RetentionDays != 0 {
+				errs = append(errs, prefix+": retention_days is only valid with delete_policy rolling")
+			}
+		case "rolling":
+			if task.RetentionDays <= 0 || task.RetentionDays > 3650 || math.IsNaN(task.RetentionDays) || math.IsInf(task.RetentionDays, 0) {
+				errs = append(errs, prefix+": rolling delete_policy requires retention_days between 0 and 3650")
+			}
+		default:
+			errs = append(errs, prefix+": delete_policy must be after_send, never, or rolling")
+		}
+		if task.FPS < 1 || task.FPS > 60 {
+			errs = append(errs, prefix+": fps must be between 1 and 60")
+		}
+		if task.Height != 0 && (task.Height < 144 || task.Height > 2160 || task.Height%2 != 0) {
+			errs = append(errs, prefix+": height must be an even number between 144 and 2160, or omitted for native resolution")
+		}
+		if task.Encoder != "auto" && task.Encoder != "gpu" && task.Encoder != "cpu" {
+			errs = append(errs, prefix+": encoder must be auto, gpu, or cpu")
+		}
+		if task.FrameSampling != "auto" && task.FrameSampling != "keyframes" && task.FrameSampling != "full" {
+			errs = append(errs, prefix+": frame_sampling must be auto, keyframes, or full")
+		}
+		if task.DurationSeconds < 1 || task.DurationSeconds > 600 {
+			errs = append(errs, prefix+": duration_seconds must be between 1 and 600")
+		}
+
+		key := strings.Join([]string{task.Camera, task.Trigger, task.Period, task.Start, task.End}, "|")
+		if seen[key] {
+			errs = append(errs, prefix+": duplicate timelapse task")
+		}
+		seen[key] = true
+	}
+
+	if (profile.Latitude == nil) != (profile.Longitude == nil) {
+		errs = append(errs, fmt.Sprintf("Feishu profile %v must configure both latitude and longitude", id))
+	}
+	if profile.Latitude != nil && (*profile.Latitude < -90 || *profile.Latitude > 90) {
+		errs = append(errs, fmt.Sprintf("Feishu profile %v latitude must be between -90 and 90", id))
+	}
+	if profile.Longitude != nil && (*profile.Longitude < -180 || *profile.Longitude > 180) {
+		errs = append(errs, fmt.Sprintf("Feishu profile %v longitude must be between -180 and 180", id))
+	}
+	if needsSolar && (profile.Latitude == nil || profile.Longitude == nil) {
+		errs = append(errs, fmt.Sprintf("Feishu profile %v needs latitude and longitude for sunrise/sunset timelapse tasks", id))
+	}
+
+	return errs
+}
+
+func validTimelapseClock(value string) bool {
+	if len(value) != len("15:04") {
+		return false
+	}
+	_, err := time.Parse("15:04", value)
+	return err == nil
+}
+
+func validateFeishuTimelapseCameras(id int, profile *models.Feishu, cameras map[string]json.RawMessage) []string {
+	var errs []string
+	for taskID, task := range profile.Timelapses {
+		if task.Camera != "" {
+			if _, ok := cameras[task.Camera]; !ok {
+				errs = append(errs, fmt.Sprintf("Feishu timelapses task %v, profile %v: unknown Frigate camera %q", taskID, id, task.Camera))
+			}
+		}
+	}
+	return errs
 }
 
 func (c *Config) validateAppMode() []string {
@@ -706,7 +880,7 @@ func (c *Config) validateFeishu(id int) []string {
 	}
 
 	// Warn if nothing would ever be sent
-	if !c.Alerts.Feishu[id].SendText && !c.Alerts.Feishu[id].SendSnapshot && !c.Alerts.Feishu[id].SendPreview && !c.Alerts.Feishu[id].SendClip {
+	if !c.Alerts.Feishu[id].SendText && !c.Alerts.Feishu[id].SendSnapshot && !c.Alerts.Feishu[id].SendPreview && !c.Alerts.Feishu[id].SendClip && len(c.Alerts.Feishu[id].Timelapses) == 0 {
 		log.Warn().Msgf("Feishu profile ID %v is enabled, but send_text, send_snapshot, send_preview & send_clip are all disabled. No notifications will be sent.", id)
 	}
 

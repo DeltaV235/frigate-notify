@@ -195,8 +195,29 @@ type Feishu struct {
 	ExtraCameras map[string][]string `koanf:"extra_cameras" json:"extra_cameras,omitempty" doc:"Cameras whose recording is attached to a review, keyed by the camera which alerted"`
 	// A long recording is split to fit Feishu's file limit, and several cameras multiply
 	// the parts, so the total sent for one review is capped.
-	MaxClips int  `koanf:"max_clips" json:"max_clips,omitempty" minimum:"1" doc:"Maximum number of video segments sent for one review" default:"15"`
-	Insecure bool `koanf:"ignoressl" json:"ignoressl,omitempty" enum:"true,false" doc:"Ignore TLS/SSL errors" default:"false"`
+	MaxClips   int         `koanf:"max_clips" json:"max_clips,omitempty" minimum:"1" doc:"Maximum number of video segments sent for one review" default:"15"`
+	Insecure   bool        `koanf:"ignoressl" json:"ignoressl,omitempty" enum:"true,false" doc:"Ignore TLS/SSL errors" default:"false"`
+	Latitude   *float64    `koanf:"latitude" json:"latitude,omitempty" minimum:"-90" maximum:"90" doc:"Latitude used to calculate sunrise and sunset for timelapse tasks"`
+	Longitude  *float64    `koanf:"longitude" json:"longitude,omitempty" minimum:"-180" maximum:"180" doc:"Longitude used to calculate sunrise and sunset for timelapse tasks"`
+	Timelapses []Timelapse `koanf:"timelapses" json:"timelapses,omitempty" doc:"Daily timelapse videos sent to this Feishu chat"`
+}
+
+// Timelapse describes one daily Frigate recording export sent to Feishu.
+type Timelapse struct {
+	Camera          string  `koanf:"camera" json:"camera" doc:"Frigate camera name"`
+	Trigger         string  `koanf:"trigger" json:"trigger" example:"sunset" doc:"Daily trigger: sunrise, sunset, or a local time in HH:MM format"`
+	Period          string  `koanf:"period" json:"period" enum:"sunrise_sunset,sunset_sunrise,custom" doc:"Recording window to export"`
+	Start           string  `koanf:"start" json:"start,omitempty" example:"08:00" doc:"Custom period start time in local HH:MM format"`
+	End             string  `koanf:"end" json:"end,omitempty" example:"17:00" doc:"Custom period end time in local HH:MM format; not later than start means next day"`
+	Title           string  `koanf:"title" json:"title,omitempty" doc:"Optional rich-post title template; supports CameraName, Camera, and Date"`
+	Collection      string  `koanf:"collection" json:"collection,omitempty" doc:"Frigate export case name; empty leaves the export uncategorized"`
+	DeletePolicy    string  `koanf:"delete_policy" json:"delete_policy,omitempty" enum:"after_send,never,rolling" doc:"When to delete the Frigate export" default:"after_send"`
+	RetentionDays   float64 `koanf:"retention_days" json:"retention_days,omitempty" doc:"Days to keep this task's exports when delete_policy is rolling"`
+	FPS             int     `koanf:"fps" json:"fps,omitempty" minimum:"1" maximum:"60" doc:"Output video frames per second" default:"15"`
+	Height          int     `koanf:"height" json:"height,omitempty" minimum:"0" maximum:"2160" doc:"Optional output height; zero preserves the camera recording's native resolution" default:"0"`
+	Encoder         string  `koanf:"encoder" json:"encoder,omitempty" enum:"auto,gpu,cpu" doc:"auto tries GPU then CPU; gpu and cpu never switch encoders" default:"auto"`
+	FrameSampling   string  `koanf:"frame_sampling" json:"frame_sampling,omitempty" enum:"auto,keyframes,full" doc:"auto uses keyframe-only decoding for long timelapses; full decodes every frame" default:"auto"`
+	DurationSeconds int     `koanf:"duration_seconds" json:"duration_seconds,omitempty" minimum:"1" maximum:"600" doc:"Target output video length in seconds; does not extend a shorter recording" default:"60"`
 }
 
 type Matrix struct {

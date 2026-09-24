@@ -228,6 +228,17 @@ alerts:
     max_clips:
     # Set to true to allow self-signed certificates
     ignoressl:
+    # Shared coordinates for sunrise/sunset timelapse schedules. Container TZ sets local time.
+    latitude:
+    longitude:
+    # Optional daily MP4 timelapses; each task sends one video to this profile's chat.
+    # Each task may set collection (Frigate case name; empty = root), delete_policy
+    # (after_send, never, rolling), and retention_days (required for rolling).
+    # duration_seconds defaults to 60 (1-600). fps defaults to 15; optional height scales
+    # the recording stream, otherwise its native resolution is retained.
+    # encoder: auto (GPU then CPU), gpu (GPU only), or cpu (CPU only).
+    # frame_sampling: auto (keyframes for long ranges), keyframes, or full.
+    timelapses: []
     # Custom notification template, if desired
     template:
     # Optional filters, restricting which events use this profile

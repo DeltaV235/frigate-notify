@@ -96,24 +96,39 @@ alerts:
     template:
 
   feishu:
-    enabled: false
-    server:
-    app_id:
-    app_secret:
-    chat_id:
-    send_text:
-    send_snapshot:
-    send_preview:
-    send_clip:
-    clip_source:
-    genai_timeout:
-    label_names:
-    gif_repeats:
-    merge_window:
-    extra_cameras: {}
-    max_clips:
-    ignoressl:
-    template:
+    - enabled: false
+      server:
+      app_id:
+      app_secret:
+      chat_id:
+      send_text:
+      send_snapshot:
+      send_preview:
+      send_clip:
+      clip_source:
+      genai_timeout:
+      label_names:
+      gif_repeats:
+      merge_window:
+      extra_cameras: {}
+      max_clips:
+      ignoressl:
+      latitude:
+      longitude:
+      timelapses:
+        - camera: garden
+          trigger: sunset
+          period: sunrise_sunset
+          title: "{{ .CameraName }} 每日延时摄影 {{ .Date }}"
+          collection: 每日延时摄影
+          delete_policy: rolling
+          retention_days: 7
+          duration_seconds: 60
+          fps: 15
+          encoder: auto
+          frame_sampling: auto
+          # height: 1080  # Omit to retain the recording stream's resolution
+      template:
 
   gotify:
     enabled: false
