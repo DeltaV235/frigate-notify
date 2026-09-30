@@ -492,12 +492,7 @@ func feishuSendReviews(reviews []models.Review) {
 			continue
 		}
 
-		var title string
-		if profile.Title != "" {
-			title = renderMessage(profile.Title, event, "title", "Feishu")
-		} else {
-			title = renderMessage(feishuReviewTitle, event, "title", "Feishu")
-		}
+		title := feishuReviewPostTitle(profile, event, description)
 
 		status := feishuStatus(id)
 		feishuMessageMu.Lock()
@@ -524,6 +519,20 @@ func feishuSendReviews(reviews []models.Review) {
 	}
 
 	feishuFinishReviews(reviews)
+}
+
+// feishuReviewPostTitle keeps the review context alongside any GenAI title.
+func feishuReviewPostTitle(profile models.Feishu, event models.Event, description feishuDescription) string {
+	var title string
+	if profile.Title != "" {
+		title = renderMessage(profile.Title, event, "title", "Feishu")
+	} else {
+		title = renderMessage(feishuReviewTitle, event, "title", "Feishu")
+	}
+	if genAITitle := strings.TrimSpace(description.Title); genAITitle != "" {
+		return title + "\n▍" + genAITitle
+	}
+	return title
 }
 
 // feishuExtraClips collects the extra camera angles configured for the cameras being
@@ -781,10 +790,18 @@ func feishuReviewText(event models.Event, description feishuDescription, profile
 		return nil
 	}
 	if !description.Empty() {
-		header := description.Title
-		if header == "" {
-			header = feishuReviewHeader(event)
+		if strings.TrimSpace(description.Title) != "" {
+			// The GenAI title is already in the rich post title. Keep only the
+			// summary here so the first message does not repeat it.
+			paragraphs := feishuTextParagraphs(description.Summary)
+			if len(paragraphs) == 0 {
+				// A title-only description still needs post content when no media
+				// was available for the review.
+				return [][]feishuPostNode{feishuBlankParagraph()}
+			}
+			return paragraphs
 		}
+		header := feishuReviewHeader(event)
 		// Plain text only. Both ways of emphasising this line break the message for
 		// apps like this one:
 		//   - the `md` tag is rejected by older clients ("please upgrade to view")

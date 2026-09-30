@@ -210,22 +210,64 @@ func TestFeishuReviewTextWithDescription(t *testing.T) {
 	links := feishuLinks{publicURL: "https://frigate.test"}
 	event := feishuEventFromReviews([]models.Review{review}, links)
 	paragraphs := feishuReviewText(event, description, models.Feishu{SendText: true})
-	if len(paragraphs) != 2 {
-		t.Fatalf("Expected: 2 paragraph(s), Got: %v", len(paragraphs))
+	if len(paragraphs) != 1 {
+		t.Fatalf("Expected: 1 paragraph, Got: %v", len(paragraphs))
 	}
-	// Plain text with a leading marker: `md` and the `style` field are both
-	// unsupported for custom bot apps and make the whole message unrenderable
-	if paragraphs[0][0].Tag != "text" || paragraphs[0][0].Text != "▍Person at door" {
-		t.Errorf("Expected a marked text heading, Got: %v", paragraphs[0][0])
+	if paragraphs[0][0].Tag != "text" || paragraphs[0][0].Text != "Someone walked up to the door." {
+		t.Errorf("Expected only the summary, Got: %v", paragraphs[0][0])
 	}
-	if paragraphs[1][0].Text != "Someone walked up to the door." {
-		t.Errorf("Expected the summary, Got: %v", paragraphs[1][0].Text)
+	payload, err := feishuBuildPostPayload("oc_test", feishuReviewPostTitle(models.Feishu{}, event, description), paragraphs)
+	if err != nil {
+		t.Fatalf("Unable to build review post: %v", err)
+	}
+	var message feishuMessageRequest
+	if err := json.Unmarshal(payload, &message); err != nil {
+		t.Fatalf("Unable to decode review post: %v", err)
+	}
+	var locales map[string]feishuPostLocale
+	if err := json.Unmarshal([]byte(message.Content), &locales); err != nil {
+		t.Fatalf("Unable to decode review content: %v", err)
+	}
+	if got := locales["zh_cn"].Title; got != "Front Door · 事件回顾\n▍Person at door" {
+		t.Errorf("Expected the GenAI title on the next line of the post title, Got: %q", got)
 	}
 	// Frigate links are deliberately left out of Feishu messages
 	for _, paragraph := range paragraphs {
 		if strings.Contains(paragraph[0].Text, "http") {
 			t.Errorf("Expected no links in the review text, Got: %v", paragraph[0].Text)
 		}
+	}
+}
+
+func TestFeishuReviewTextWithTitleOnly(t *testing.T) {
+	event := models.Event{}
+	paragraphs := feishuReviewText(event, feishuDescription{Title: "Person at door"}, models.Feishu{SendText: true})
+	if len(paragraphs) != 1 || len(paragraphs[0]) != 1 || paragraphs[0][0].Text != " " {
+		t.Errorf("Expected a blank post paragraph for a title-only description, Got: %v", paragraphs)
+	}
+}
+
+func TestFeishuReviewPostTitle(t *testing.T) {
+	event := models.Event{}
+	event.Extra.CameraName = "Front Door"
+	cases := []struct {
+		name        string
+		profile     models.Feishu
+		description feishuDescription
+		want        string
+	}{
+		{"GenAI title keeps review context", models.Feishu{}, feishuDescription{Title: "Person at door"}, "Front Door · 事件回顾\n▍Person at door"},
+		{"GenAI title keeps configured context", models.Feishu{AlertCommon: models.AlertCommon{Title: "Custom title"}}, feishuDescription{Title: "Person at door"}, "Custom title\n▍Person at door"},
+		{"timeout falls back to default", models.Feishu{}, feishuDescription{}, "Front Door · 事件回顾"},
+		{"missing title falls back to configured", models.Feishu{AlertCommon: models.AlertCommon{Title: "Custom title"}}, feishuDescription{Summary: "Someone walked up."}, "Custom title"},
+		{"blank title falls back to default", models.Feishu{}, feishuDescription{Title: "  \n "}, "Front Door · 事件回顾"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := feishuReviewPostTitle(tc.profile, event, tc.description); got != tc.want {
+				t.Errorf("Expected %q, Got: %q", tc.want, got)
+			}
+		})
 	}
 }
 
