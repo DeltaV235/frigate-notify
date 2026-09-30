@@ -12,6 +12,49 @@ import (
 	"github.com/0x2142/frigate-notify/models"
 )
 
+func TestFeishuTimelapseRetryBackoffAndDeadline(t *testing.T) {
+	failedAt := time.Date(2026, time.September, 29, 18, 0, 0, 0, time.UTC)
+	day := "2026-09-29"
+	var retry feishuTimelapseRetry
+	for index, minutes := range []int{1, 2, 4, 8, 10, 10, 10} {
+		retry = retry.next(day, failedAt)
+		wantDelay := time.Duration(minutes) * time.Minute
+		if delay := retry.after.Sub(failedAt); delay != wantDelay {
+			t.Fatalf("failure %d: delay = %s, want %s", index+1, delay, wantDelay)
+		}
+		if retry.attempts != index+1 {
+			t.Fatalf("failure %d: attempt count = %d", index+1, retry.attempts)
+		}
+		if retry.ready(day, retry.after.Add(-time.Nanosecond)) {
+			t.Fatalf("failure %d: retry became ready before its deadline", index+1)
+		}
+		if !retry.ready(day, retry.after) {
+			t.Fatalf("failure %d: retry is not ready at its deadline", index+1)
+		}
+		// Each export can itself take several minutes. Backoff must start at
+		// failure, rather than at the previous attempt's start or deadline.
+		failedAt = retry.after.Add(3 * time.Minute)
+	}
+}
+
+func TestFeishuTimelapseRetryNewDueDayBypassesAndResetsBackoff(t *testing.T) {
+	failedAt := time.Date(2026, time.September, 29, 17, 59, 0, 0, time.UTC)
+	var retry feishuTimelapseRetry
+	for attempt := 0; attempt < 6; attempt++ {
+		retry = retry.next("2026-09-28", failedAt)
+	}
+	if retry.ready("2026-09-28", failedAt) {
+		t.Fatal("failed catch-up should still be waiting")
+	}
+	if !retry.ready("2026-09-29", failedAt) {
+		t.Fatal("newly due day was blocked by the older catch-up's backoff")
+	}
+	retry = retry.next("2026-09-29", failedAt)
+	if retry.attempts != 1 || retry.after.Sub(failedAt) != time.Minute {
+		t.Fatalf("new day did not reset retry history: %+v", retry)
+	}
+}
+
 func TestCalculateFeishuTimelapseWindowCustomAcrossMidnight(t *testing.T) {
 	originalLocal := time.Local
 	time.Local = time.FixedZone("test", 8*60*60)

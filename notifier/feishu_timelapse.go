@@ -27,17 +27,50 @@ const (
 	feishuTimelapseDefaultDuration = 60 * time.Second
 	feishuTimelapseFPS             = 15
 	feishuTimelapseMaxTries        = 5
+	feishuTimelapseRetryInitial    = time.Minute
+	feishuTimelapseRetryMax        = 10 * time.Minute
 )
 
 var errFrigateTimelapseTooLarge = errors.New("Frigate timelapse exceeds the download size guard")
 
 type feishuTimelapseState struct {
-	LastSent map[string]string `json:"last_sent"`
+	LastSent map[string]string                   `json:"last_sent"`
+	Pending  map[string]*feishuTimelapseProgress `json:"pending,omitempty"`
 }
 
 type feishuTimelapseRetry struct {
-	day   string
-	after time.Time
+	day      string
+	after    time.Time
+	attempts int
+	stage    string
+}
+
+func (retry feishuTimelapseRetry) nextStage(day, stage string, failedAt time.Time) feishuTimelapseRetry {
+	if retry.stage != stage {
+		retry.attempts = 0
+	}
+	next := retry.next(day, failedAt)
+	next.stage = stage
+	return next
+}
+
+func (retry feishuTimelapseRetry) ready(day string, now time.Time) bool {
+	return retry.day != day || !now.Before(retry.after)
+}
+
+func (retry feishuTimelapseRetry) next(day string, failedAt time.Time) feishuTimelapseRetry {
+	attempts := 1
+	if retry.day == day {
+		attempts = retry.attempts + 1
+	}
+	delay := feishuTimelapseRetryInitial
+	for attempt := 1; attempt < attempts && delay < feishuTimelapseRetryMax; attempt++ {
+		delay *= 2
+	}
+	if delay > feishuTimelapseRetryMax {
+		delay = feishuTimelapseRetryMax
+	}
+	return feishuTimelapseRetry{day: day, after: failedAt.Add(delay), attempts: attempts}
 }
 
 var feishuTimelapseStateMu sync.Mutex
@@ -74,10 +107,11 @@ func RunFeishuTimelapseOnce(camera, localDate string) error {
 			return fmt.Errorf("timelapse for %s on %s was already sent", camera, localDate)
 		}
 		log.Info().Str("camera", camera).Time("window_start", window.start).Time("window_end", window.end).Msg("Starting one-time Feishu timelapse")
-		if err := feishuSendTimelapse(profile, task, window); err != nil {
+		if err := feishuSendTimelapse(profile, task, window, &state); err != nil {
 			return err
 		}
 		state.LastSent[stateKey] = localDate
+		delete(state.Pending, stateKey)
 		if err := saveFeishuTimelapseState(state); err != nil {
 			return fmt.Errorf("timelapse sent but completion state could not be saved: %w", err)
 		}
@@ -114,16 +148,20 @@ func feishuTimelapseScheduleLoop() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for range ticker.C {
-		now := time.Now()
 		profiles := append([]models.Feishu(nil), config.ConfigData.Alerts.Feishu...)
 		for profileID, profile := range profiles {
 			if !profile.Enabled || len(profile.Timelapses) == 0 {
 				continue
 			}
 			for taskID, task := range profile.Timelapses {
+				now := time.Now()
 				stateKey := feishuTimelapseStateKey(profile, task)
 				if task.DeletePolicy == "rolling" && now.Sub(lastPrune[stateKey]) >= time.Hour {
-					if err := pruneFrigateTimelapseExports(stateKey, task.RetentionDays, now); err != nil {
+					pendingID := ""
+					if pending := state.Pending[stateKey]; pending != nil && !pending.Sent {
+						pendingID = pending.ExportID
+					}
+					if err := pruneFrigateTimelapseExports(stateKey, task.RetentionDays, now, pendingID); err != nil {
 						log.Warn().Err(err).Str("camera", task.Camera).Msg("Unable to prune old Frigate timelapse exports")
 					}
 					lastPrune[stateKey] = now
@@ -138,16 +176,25 @@ func feishuTimelapseScheduleLoop() {
 				}
 				candidateDay := candidate.day.Format("2006-01-02")
 				// A failed catch-up for an older day must not delay a newly due day.
-				if retry, exists := retryAfter[stateKey]; exists && retry.day == candidateDay && now.Before(retry.after) {
+				if retry, exists := retryAfter[stateKey]; exists && !retry.ready(candidateDay, now) {
 					continue
 				}
-				err := feishuSendTimelapse(profile, task, candidate)
+				err := feishuSendTimelapse(profile, task, candidate, &state)
 				if err != nil {
-					log.Error().Err(err).Str("camera", task.Camera).Time("window_start", candidate.start).Time("window_end", candidate.end).Msg("Feishu timelapse task failed")
-					retryAfter[stateKey] = feishuTimelapseRetry{day: candidateDay, after: time.Now().Add(time.Hour)}
+					failedAt := time.Now()
+					stage := "task"
+					var stageErr *feishuTimelapseStageError
+					if errors.As(err, &stageErr) {
+						stage = stageErr.stage
+					}
+					retry := retryAfter[stateKey].nextStage(candidateDay, stage, failedAt)
+					retryAfter[stateKey] = retry
+					log.Error().Err(err).Str("camera", task.Camera).Time("window_start", candidate.start).Time("window_end", candidate.end).
+						Str("stage", stage).Int("retry_attempt", retry.attempts).Dur("retry_delay", retry.after.Sub(failedAt)).Time("retry_at", retry.after).Msg("Feishu timelapse task failed")
 					continue
 				}
 				state.LastSent[stateKey] = candidateDay
+				delete(state.Pending, stateKey)
 				if err := saveFeishuTimelapseState(state); err != nil {
 					log.Error().Err(err).Str("camera", task.Camera).Msg("Timelapse was sent but its completion state could not be saved; it may be repeated after restart")
 				} else {
@@ -351,114 +398,6 @@ func saveFeishuTimelapseState(state feishuTimelapseState) error {
 	return os.Rename(temporary, path)
 }
 
-func feishuSendTimelapse(profile models.Feishu, task models.Timelapse, window feishuTimelapseWindow) error {
-	// Check and upload the cover before starting a potentially long export. The
-	// cover is a single frame from the midpoint of the requested recording.
-	coverKey, err := feishuTimelapseCoverKey(profile, task, window)
-	if err != nil {
-		return fmt.Errorf("unable to prepare timelapse cover: %w", err)
-	}
-	var clip []byte
-	var exportID string
-	var duration time.Duration
-	lastSize := 0
-	guardExceeded := false
-	gpuAvailable := task.Encoder != "cpu"
-	allowCPU := task.Encoder != "gpu"
-	stateKey := feishuTimelapseStateKey(profile, task)
-	exportName := frigateTimelapseExportName(stateKey, task, window)
-	for attempt := 0; attempt < feishuTimelapseMaxTries; attempt++ {
-		cpuArgs, videoDuration := timelapseFFmpegArgsForTask(window.end.Sub(window.start), attempt, task)
-		frameSampling := timelapseFrameSampling(task, window.end.Sub(window.start), videoDuration)
-		var oversized bool
-		encoder := "h264_nvenc"
-		started := time.Now()
-		if gpuAvailable {
-			gpuArgs, _ := timelapseGPUFFmpegArgsForTask(window.end.Sub(window.start), attempt, task)
-			inputArgs := "-an -hwaccel cuda -hwaccel_output_format cuda"
-			if frameSampling == "keyframes" {
-				inputArgs += " -skip_frame nokey"
-			}
-			clip, exportID, oversized, err = createFrigateTimelapse(task.Camera, window.start, window.end, exportName, inputArgs, gpuArgs, false)
-			if err != nil && !oversized && allowCPU {
-				log.Warn().Err(err).Str("camera", task.Camera).Msg("GPU timelapse export failed; retrying with CPU")
-				gpuAvailable = false
-				cleanupFrigateTimelapseExport(exportID)
-			}
-		}
-		if !gpuAvailable && allowCPU {
-			encoder = "libx264"
-			started = time.Now()
-			inputArgs := "-an -hwaccel none -hwaccel_output_format yuv420p"
-			if frameSampling == "keyframes" {
-				inputArgs += " -skip_frame nokey"
-			}
-			clip, exportID, oversized, err = createFrigateTimelapse(task.Camera, window.start, window.end, exportName, inputArgs, cpuArgs, true)
-		}
-		if err != nil {
-			if oversized {
-				guardExceeded = true
-				cleanupFrigateTimelapseExport(exportID)
-				continue
-			}
-			if exportID != "" {
-				cleanupFrigateTimelapseExport(exportID)
-			}
-			return err
-		}
-		duration = videoDuration
-		log.Info().Str("camera", task.Camera).Str("export_id", exportID).Str("encoder", encoder).Str("frame_sampling", frameSampling).Dur("export_elapsed", time.Since(started)).Int("video_bytes", len(clip)).Dur("video_duration", duration).Msg("Frigate timelapse export downloaded")
-		if len(clip) == 0 {
-			cleanupFrigateTimelapseExport(exportID)
-			return errors.New("Frigate timelapse export was empty")
-		}
-		if len(clip) <= feishuTimelapseTargetBytes {
-			break
-		}
-		lastSize = len(clip)
-		cleanupFrigateTimelapseExport(exportID)
-		clip = nil
-	}
-	if len(clip) == 0 {
-		if lastSize > 0 {
-			return fmt.Errorf("timelapse remained %d bytes after %d encoding attempts; refusing to upload above the %d-byte budget", lastSize, feishuTimelapseMaxTries, feishuTimelapseTargetBytes)
-		}
-		if guardExceeded {
-			return fmt.Errorf("timelapse exceeded Frigate's download guard after %d encoding attempts; refusing to upload", feishuTimelapseMaxTries)
-		}
-		return errors.New("Frigate timelapse export was empty")
-	}
-	if len(clip) > feishuTimelapseTargetBytes || len(clip) > feishuMaxFileBytes {
-		return fmt.Errorf("timelapse is %d bytes after %d encoding attempts; refusing to upload above the size budget", len(clip), feishuTimelapseMaxTries)
-	}
-	if task.Collection != "" {
-		if err := assignFrigateTimelapseCollection(exportID, task.Collection); err != nil {
-			return fmt.Errorf("unable to archive timelapse in Frigate collection %q: %w", task.Collection, err)
-		}
-	}
-
-	fileName := fmt.Sprintf("timelapse-%s-%s.mp4", task.Camera, window.day.Format("2006-01-02"))
-	fileKey, err := feishuUploadFile(profile, fileName, clip, int(duration.Milliseconds()))
-	if err != nil {
-		return err
-	}
-	title := feishuTimelapseTitle(task, window)
-	paragraphs := [][]feishuPostNode{
-		feishuBlankParagraph(),
-		{{Tag: "media", FileKey: fileKey, ImageKey: coverKey}},
-	}
-	feishuMessageMu.Lock()
-	err = feishuSendPost(profile, title, paragraphs)
-	feishuMessageMu.Unlock()
-	if err != nil {
-		return err
-	}
-	if task.DeletePolicy == "" || task.DeletePolicy == "after_send" {
-		cleanupFrigateTimelapseExport(exportID)
-	}
-	return nil
-}
-
 func feishuTimelapseCoverKey(profile models.Feishu, task models.Timelapse, window feishuTimelapseWindow) (string, error) {
 	midpoint := window.start.Add(window.end.Sub(window.start) / 2)
 	server := strings.TrimSuffix(config.ConfigData.Frigate.Server, "/")
@@ -518,8 +457,8 @@ func timelapseFFmpegArgsForTask(sourceDuration time.Duration, attempt int, task 
 func timelapseGPUFFmpegArgsForTask(sourceDuration time.Duration, attempt int, task models.Timelapse) (string, time.Duration) {
 	setPTS, bitrate, videoDuration := timelapseEncodingBudget(sourceDuration, attempt, task.DurationSeconds)
 	// CUDA frames stay on the GPU through any scaling and NVENC. Frigate's CPU
-	// fallback cannot use scale_cuda, so the caller starts a separate software
-	// export if this job fails.
+	// fallback cannot use scale_cuda, so auto mode starts a separate software
+	// export if this job fails. GPU-only mode never starts a software export.
 	filter := fmt.Sprintf("setpts=%.9f*PTS", setPTS)
 	if task.Height > 0 {
 		filter += fmt.Sprintf(",scale_cuda=-2:%d", task.Height)
@@ -591,7 +530,7 @@ type frigateExportJobResponse struct {
 	ErrorMessage string `json:"error_message"`
 }
 
-func createFrigateTimelapse(camera string, start, end time.Time, name, inputArgs, outputArgs string, cpuFallback bool) ([]byte, string, bool, error) {
+func startFrigateTimelapse(camera string, start, end time.Time, name, inputArgs, outputArgs string, cpuFallback bool) (string, error) {
 	server := strings.TrimSuffix(config.ConfigData.Frigate.Server, "/")
 	path := fmt.Sprintf("/api/export/custom/%s/start/%.3f/end/%.3f", url.PathEscape(camera), float64(start.UnixNano())/1e9, float64(end.UnixNano())/1e9)
 	requestBody, _ := json.Marshal(map[string]interface{}{
@@ -604,29 +543,33 @@ func createFrigateTimelapse(camera string, start, end time.Time, name, inputArgs
 	headers := append([]map[string]string{{"Content-Type": "application/json"}}, config.ConfigData.Frigate.Headers...)
 	response, err := util.HTTPPost(server+path, config.ConfigData.Frigate.Insecure, requestBody, "", headers...)
 	if err != nil {
-		return nil, "", false, fmt.Errorf("unable to start Frigate export: %w (%s)", err, strings.TrimSpace(string(response)))
+		return "", fmt.Errorf("unable to start Frigate export: %w (%s)", err, strings.TrimSpace(string(response)))
 	}
 	var created frigateExportCreateResponse
 	if err := json.Unmarshal(response, &created); err != nil {
-		return nil, "", false, fmt.Errorf("unable to parse Frigate export response: %w", err)
+		return "", fmt.Errorf("unable to parse Frigate export response: %w", err)
 	}
 	if !created.Success || created.ExportID == "" {
-		return nil, "", false, fmt.Errorf("Frigate did not start timelapse export: %s", created.Message)
+		return "", fmt.Errorf("%w: Frigate did not start timelapse export: %s", errFrigateTimelapseExportFailed, created.Message)
 	}
-	videoPath, err := waitForFrigateExport(created.ExportID)
-	if err != nil {
-		return nil, created.ExportID, false, err
-	}
+	return created.ExportID, nil
+}
+
+func downloadFrigateTimelapse(videoPath string) ([]byte, error) {
+	server := strings.TrimSuffix(config.ConfigData.Frigate.Server, "/")
 	fileName := filepath.Base(videoPath)
 	videoURL := server + "/exports/" + url.PathEscape(fileName)
 	clip, err := util.HTTPGetLimited(videoURL, config.ConfigData.Frigate.Insecure, "", feishuMaxFileBytes+1, config.ConfigData.Frigate.Headers...)
 	if err != nil {
 		if errors.Is(err, util.ErrResponseTooLarge) {
-			return nil, created.ExportID, true, errFrigateTimelapseTooLarge
+			return nil, errFrigateTimelapseTooLarge
 		}
-		return nil, created.ExportID, false, fmt.Errorf("unable to download Frigate timelapse export: %w", err)
+		if err.Error() == "404" {
+			return nil, fmt.Errorf("%w: video is missing", errFrigateTimelapseExportFailed)
+		}
+		return nil, fmt.Errorf("unable to download Frigate timelapse export: %w", err)
 	}
-	return clip, created.ExportID, false, nil
+	return clip, nil
 }
 
 func waitForFrigateExport(exportID string) (string, error) {
@@ -634,6 +577,7 @@ func waitForFrigateExport(exportID string) (string, error) {
 	deadline := time.Now().Add(45 * time.Minute)
 	seenExport := false
 	missingAfterSeen := 0
+	missingJob := 0
 	for time.Now().Before(deadline) {
 		exportURL := server + "/api/exports/" + url.PathEscape(exportID)
 		response, err := util.HTTPGet(exportURL, config.ConfigData.Frigate.Insecure, "", config.ConfigData.Frigate.Headers...)
@@ -646,22 +590,30 @@ func waitForFrigateExport(exportID string) (string, error) {
 			}
 			if !status.InProgress {
 				if status.VideoPath == "" {
-					return "", errors.New("Frigate export finished without a video path")
+					return "", fmt.Errorf("%w: finished without a video path", errFrigateTimelapseExportFailed)
 				}
 				return status.VideoPath, nil
 			}
 		} else if seenExport && err.Error() == "404" {
 			missingAfterSeen++
 			if missingAfterSeen >= 3 {
-				return "", fmt.Errorf("Frigate export %s disappeared before completion", exportID)
+				return "", fmt.Errorf("%w: %s disappeared before completion", errFrigateTimelapseExportFailed, exportID)
 			}
 		}
 		jobURL := server + "/api/jobs/export/" + url.PathEscape(exportID)
 		jobResponse, jobErr := util.HTTPGet(jobURL, config.ConfigData.Frigate.Insecure, "", config.ConfigData.Frigate.Headers...)
+		if err != nil && err.Error() == "404" && jobErr != nil && jobErr.Error() == "404" {
+			missingJob++
+			if missingJob >= 3 {
+				return "", fmt.Errorf("%w: %s and its job are missing", errFrigateTimelapseExportFailed, exportID)
+			}
+		} else {
+			missingJob = 0
+		}
 		if jobErr == nil {
 			var job frigateExportJobResponse
 			if json.Unmarshal(jobResponse, &job) == nil && (job.Status == "failed" || job.Status == "cancelled") {
-				return "", fmt.Errorf("Frigate export %s %s: %s", exportID, job.Status, job.ErrorMessage)
+				return "", fmt.Errorf("%w: %s %s: %s", errFrigateTimelapseExportFailed, exportID, job.Status, job.ErrorMessage)
 			}
 		}
 		time.Sleep(5 * time.Second)
@@ -743,6 +695,9 @@ func assignFrigateTimelapseCollection(exportID, collection string) error {
 	payload, _ := json.Marshal(map[string]interface{}{"ids": []string{exportID}, "export_case_id": caseID})
 	body, err := util.HTTPPost(server+"/api/exports/reassign", config.ConfigData.Frigate.Insecure, payload, "", headers...)
 	if err != nil {
+		if err.Error() == "404" {
+			return fmt.Errorf("%w: export missing during collection assignment", errFrigateTimelapseExportFailed)
+		}
 		return fmt.Errorf("assign export to Frigate collection: %w", err)
 	}
 	var result struct {
@@ -758,7 +713,7 @@ func assignFrigateTimelapseCollection(exportID, collection string) error {
 	return nil
 }
 
-func pruneFrigateTimelapseExports(stateKey string, retentionDays float64, now time.Time) error {
+func pruneFrigateTimelapseExports(stateKey string, retentionDays float64, now time.Time, pendingID string) error {
 	server := strings.TrimSuffix(config.ConfigData.Frigate.Server, "/")
 	body, err := util.HTTPGet(server+"/api/exports", config.ConfigData.Frigate.Insecure, "", config.ConfigData.Frigate.Headers...)
 	if err != nil {
@@ -772,6 +727,9 @@ func pruneFrigateTimelapseExports(stateKey string, retentionDays float64, now ti
 	prefix := "Frigate-Notify timelapse [" + stateKey[:16] + "] "
 	var oldIDs []string
 	for _, item := range exports {
+		if item.ID == pendingID {
+			continue
+		}
 		if strings.HasPrefix(item.Name, prefix) && item.Date > 0 && !item.InProgress && time.Unix(int64(item.Date), 0).Before(cutoff) {
 			oldIDs = append(oldIDs, item.ID)
 		}
