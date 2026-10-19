@@ -38,6 +38,7 @@ func (c *Config) Validate() []string {
 
 	// Validate Internal settings
 	c.validateInternal()
+	validationErrors = append(validationErrors, c.validateHealthAlerts()...)
 
 	// Validate Frigate polling method
 	if results := c.validateFrigatePolling(); len(results) > 0 {
@@ -880,7 +881,8 @@ func (c *Config) validateFeishu(id int) []string {
 	}
 
 	// Warn if nothing would ever be sent
-	if !c.Alerts.Feishu[id].SendText && !c.Alerts.Feishu[id].SendSnapshot && !c.Alerts.Feishu[id].SendPreview && !c.Alerts.Feishu[id].SendClip && len(c.Alerts.Feishu[id].Timelapses) == 0 {
+	healthTarget := c.Alerts.Health.Enabled && slices.Contains(c.Alerts.Health.FeishuProfiles, id)
+	if !healthTarget && !c.Alerts.Feishu[id].SendText && !c.Alerts.Feishu[id].SendSnapshot && !c.Alerts.Feishu[id].SendPreview && !c.Alerts.Feishu[id].SendClip && len(c.Alerts.Feishu[id].Timelapses) == 0 {
 		log.Warn().Msgf("Feishu profile ID %v is enabled, but send_text, send_snapshot, send_preview & send_clip are all disabled. No notifications will be sent.", id)
 	}
 

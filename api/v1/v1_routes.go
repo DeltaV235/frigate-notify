@@ -11,6 +11,15 @@ var V1_PREFIX string
 func Registerv1Routes(api huma.API) {
 	V1_PREFIX = "/api/v1"
 
+	huma.Register(api, huma.Operation{
+		OperationID:  "post-alertmanager",
+		Method:       http.MethodPost,
+		Path:         V1_PREFIX + "/alertmanager",
+		Summary:      "Receive camera health alerts from Alertmanager",
+		Tags:         []string{"Notifications"},
+		MaxBodyBytes: 256 * 1024,
+	}, PostAlertmanager)
+
 	// GET /readyz
 	huma.Register(api, huma.Operation{
 		OperationID: "get-readyz",

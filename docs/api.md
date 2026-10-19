@@ -32,6 +32,11 @@ OpenAPI spec available at `:8000/openapi.json` or `:8000/openapi.yaml`.
 
 ### Control
 
+ - (POST) `/api/v1/alertmanager`
+     - Receive camera health alerts from Alertmanager and forward to Feishu
+     - Supports exact camera exemptions and persistent exponential reminders
+     - Disabled by default; see [camera health alerts](./config/health-alerts.md)
+
  - (GET / POST) `/api/v1/notif_state`
      - Retrieve or set global notification state
      - Can be used to dynamically silence all notifications from Frigate-Notify

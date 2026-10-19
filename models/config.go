@@ -59,6 +59,7 @@ type Cameras struct {
 }
 
 type Alerts struct {
+	Health       HealthAlerts `koanf:"health" json:"health,omitempty" doc:"Camera health alerts received from Alertmanager"`
 	General      General      `koanf:"general" json:"general,omitempty" doc:"Common alert settings"`
 	Quiet        Quiet        `koanf:"quiet" json:"quiet,omitempty" doc:"Alert quiet periods"`
 	Zones        Zones        `koanf:"zones" json:"zones,omitempty" doc:"Allow/Block zones from alerting"`
