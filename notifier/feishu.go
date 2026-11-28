@@ -37,6 +37,9 @@ const (
 
 	feishuMaxTitleRunes = 100
 
+	// Feishu rejects card messages larger than 30 KB
+	feishuMaxCardBytes = 30 * 1024
+
 	// Height of the snapshot taken for a video segment's cover
 	feishuCoverHeight = 480
 
@@ -1249,6 +1252,143 @@ func feishuTextParagraphs(text string) [][]feishuPostNode {
 		paragraphs = append(paragraphs, []feishuPostNode{{Tag: "text", Text: line}})
 	}
 	return paragraphs
+}
+
+// ---------------------------------------------------------------------------
+// Interactive card construction (Card JSON 2.0)
+// ---------------------------------------------------------------------------
+
+// feishuCard is the subset of Card JSON 2.0 used for static notifications.
+type feishuCard struct {
+	Schema string           `json:"schema"`
+	Config feishuCardConfig `json:"config"`
+	Header feishuCardHeader `json:"header"`
+	Body   feishuCardBody   `json:"body"`
+}
+
+type feishuCardConfig struct {
+	// Card JSON 2.0 only supports shared cards, which can be updated for every
+	// recipient within 14 days. Health notices do not update cards today, but
+	// keeping the flag explicit leaves that option open.
+	UpdateMulti bool `json:"update_multi"`
+}
+
+type feishuCardHeader struct {
+	Title    feishuCardText `json:"title"`
+	Template string         `json:"template"`
+}
+
+type feishuCardText struct {
+	Tag     string `json:"tag"`
+	Content string `json:"content"`
+}
+
+type feishuCardBody struct {
+	Elements []feishuCardElement `json:"elements"`
+}
+
+type feishuCardElement struct {
+	Tag     string `json:"tag"`
+	Content string `json:"content,omitempty"`
+}
+
+// feishuCardField is one label/value row in a notice card.
+type feishuCardField struct {
+	Label string
+	Value string
+}
+
+// feishuBuildNoticeCard renders label/value rows as a static Card JSON 2.0
+// message. Values are escaped so that camera names containing Markdown syntax
+// cannot change the card layout.
+func feishuBuildNoticeCard(title, template string, fields []feishuCardField, footer string) feishuCard {
+	lines := make([]string, 0, len(fields))
+	for _, field := range fields {
+		lines = append(lines, fmt.Sprintf("**%s**：%s", field.Label, feishuEscapeMarkdown(field.Value)))
+	}
+	elements := []feishuCardElement{{
+		Tag:     "markdown",
+		Content: strings.Join(lines, "<br>"),
+	}}
+	if footer != "" {
+		elements = append(elements,
+			feishuCardElement{Tag: "hr"},
+			feishuCardElement{Tag: "markdown", Content: footer},
+		)
+	}
+	return feishuCard{
+		Schema: "2.0",
+		Config: feishuCardConfig{UpdateMulti: true},
+		Header: feishuCardHeader{
+			Title:    feishuCardText{Tag: "plain_text", Content: truncateRunes(title, feishuMaxTitleRunes)},
+			Template: template,
+		},
+		Body: feishuCardBody{Elements: elements},
+	}
+}
+
+// feishuMarkdownEscaper escapes characters which Card Markdown treats as syntax.
+// Camera names are user configuration, not Markdown, so they must render literally.
+var feishuMarkdownEscaper = strings.NewReplacer(
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
+	"*", "&#42;",
+	"_", "&#95;",
+	"~", "&#126;",
+	"`", "&#96;",
+	"[", "&#91;",
+	"]", "&#93;",
+	"(", "&#40;",
+	")", "&#41;",
+	"#", "&#35;",
+	"!", "&#33;",
+	"|", "&#124;",
+	"\\", "&#92;",
+	"\r", " ",
+	"\n", " ",
+)
+
+func feishuEscapeMarkdown(input string) string {
+	return feishuMarkdownEscaper.Replace(input)
+}
+
+// feishuSendCard sends an interactive card to the configured chat.
+func feishuSendCard(profile models.Feishu, card feishuCard) error {
+	payload, err := feishuBuildCardPayload(profile.ChatID, card)
+	if err != nil {
+		return err
+	}
+	log.Debug().
+		Int("payload_bytes", len(payload)).
+		Str("schema", card.Schema).
+		Str("header_template", card.Header.Template).
+		Int("elements", len(card.Body.Elements)).
+		Msg("Sending Feishu card")
+	_, err = feishuPost(profile, feishuMessagePath, feishuMessageParams, payload, feishuJSONContentType)
+	return err
+}
+
+// feishuBuildCardPayload assembles the request body for an interactive card.
+// Feishu expects `content` to be the card JSON encoded as a string, so the card
+// is marshalled on its own and the outer marshal handles all escaping.
+func feishuBuildCardPayload(chatID string, card feishuCard) ([]byte, error) {
+	content, err := json.Marshal(card)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := json.Marshal(feishuMessageRequest{
+		ReceiveID: chatID,
+		MsgType:   "interactive",
+		Content:   string(content),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(payload) > feishuMaxCardBytes {
+		return nil, fmt.Errorf("Feishu card message is %d bytes, above the %d byte limit", len(payload), feishuMaxCardBytes)
+	}
+	return payload, nil
 }
 
 func truncateRunes(input string, limit int) string {

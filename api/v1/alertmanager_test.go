@@ -67,8 +67,28 @@ func TestAlertmanagerForwardsOnlyNonexemptCameraAndDeduplicates(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 				t.Error(err)
 			}
-			if request.ReceiveID != "health-room" || request.MsgType != "post" {
+			if request.ReceiveID != "health-room" || request.MsgType != "interactive" {
 				t.Errorf("wrong destination/type: %+v", request)
+			}
+			var card struct {
+				Schema string `json:"schema"`
+				Header struct {
+					Template string `json:"template"`
+				} `json:"header"`
+			}
+			if err := json.Unmarshal([]byte(request.Content), &card); err != nil {
+				t.Errorf("card content is not JSON: %v", err)
+			} else {
+				if card.Schema != "2.0" {
+					t.Errorf("wrong card schema: %s", card.Schema)
+				}
+				expectedTemplate := "red"
+				if messages.Load() == 1 {
+					expectedTemplate = "green"
+				}
+				if card.Header.Template != expectedTemplate {
+					t.Errorf("wrong card template: got %s, want %s", card.Header.Template, expectedTemplate)
+				}
 			}
 			if !strings.Contains(request.Content, "后院") {
 				t.Errorf("health notification did not use the friendly name: %s", request.Content)

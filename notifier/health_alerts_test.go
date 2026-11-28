@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -32,6 +33,86 @@ func healthTestBatch(camera string, start time.Time) models.AlertmanagerWebhook 
 
 func healthTestProfiles() map[int]models.Feishu {
 	return map[int]models.Feishu{0: {AppID: "test-app", ChatID: "test-chat"}}
+}
+
+func TestHealthAlertCardFiringAndResolved(t *testing.T) {
+	start := time.Date(2026, 11, 28, 21, 0, 0, 0, time.UTC)
+	end := start.Add(75 * time.Minute)
+
+	firing := healthAlertCard(models.HealthAlert{Status: "firing", StartsAt: start}, "前门 & <测试>")
+	if firing.Schema != "2.0" {
+		t.Errorf("Expected schema 2.0, Got: %v", firing.Schema)
+	}
+	if firing.Header.Template != "red" {
+		t.Errorf("Expected: red, Got: %v", firing.Header.Template)
+	}
+	if firing.Header.Title.Content != "前门 & <测试> · 摄像头持续不可用" {
+		t.Errorf("Unexpected title: %v", firing.Header.Title.Content)
+	}
+	if len(firing.Body.Elements) != 3 {
+		t.Fatalf("Expected: 3 elements, Got: %v", len(firing.Body.Elements))
+	}
+	body := firing.Body.Elements[0].Content
+	for _, expected := range []string{
+		"**摄像头**：前门 &amp; &lt;测试&gt;",
+		"**状态**：持续不可用",
+		"**开始时间**：" + start.Local().Format("2006-01-02 15:04:05"),
+	} {
+		if !strings.Contains(body, expected) {
+			t.Errorf("Expected %q in card body, Got: %v", expected, body)
+		}
+	}
+	if strings.Contains(body, "解除时间") || strings.Contains(body, "持续时长") {
+		t.Errorf("Firing card contains recovery fields: %v", body)
+	}
+	if !strings.Contains(firing.Body.Elements[2].Content, "Frigate 健康告警") {
+		t.Errorf("Unexpected footer: %v", firing.Body.Elements[2].Content)
+	}
+
+	resolved := healthAlertCard(models.HealthAlert{
+		Status:   "resolved",
+		StartsAt: start,
+		EndsAt:   end,
+	}, "前门")
+	if resolved.Header.Template != "green" {
+		t.Errorf("Expected: green, Got: %v", resolved.Header.Template)
+	}
+	if resolved.Header.Title.Content != "前门 · 摄像头已恢复" {
+		t.Errorf("Unexpected title: %v", resolved.Header.Title.Content)
+	}
+	body = resolved.Body.Elements[0].Content
+	for _, expected := range []string{
+		"**状态**：已恢复",
+		"**开始时间**：" + start.Local().Format("2006-01-02 15:04:05"),
+		"**解除时间**：" + end.Local().Format("2006-01-02 15:04:05"),
+		"**持续时长**：1 小时 15 分钟",
+	} {
+		if !strings.Contains(body, expected) {
+			t.Errorf("Expected %q in card body, Got: %v", expected, body)
+		}
+	}
+	if !strings.Contains(resolved.Body.Elements[2].Content, "恢复已由 Frigate 实时帧确认") {
+		t.Errorf("Unexpected footer: %v", resolved.Body.Elements[2].Content)
+	}
+}
+
+func TestFeishuHumanDuration(t *testing.T) {
+	cases := []struct {
+		duration time.Duration
+		expected string
+	}{
+		{0, "0 秒"},
+		{30 * time.Second, "30 秒"},
+		{90 * time.Second, "1 分钟"},
+		{75 * time.Minute, "1 小时 15 分钟"},
+		{26 * time.Hour, "1 天 2 小时"},
+		{49*time.Hour + 3*time.Minute, "2 天 1 小时 3 分钟"},
+	}
+	for _, test := range cases {
+		if got := feishuHumanDuration(test.duration); got != test.expected {
+			t.Errorf("Expected: %v, Got: %v", test.expected, got)
+		}
+	}
 }
 
 func TestHealthExemptCamerasDoNotSendOrCreateReminderState(t *testing.T) {

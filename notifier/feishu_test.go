@@ -165,6 +165,142 @@ func TestFeishuBuildPostPayloadOmitsEmptyTitle(t *testing.T) {
 	}
 }
 
+func TestFeishuBuildCardPayload(t *testing.T) {
+	card := feishuBuildNoticeCard("Frigate Alert", "red", []feishuCardField{
+		{Label: "摄像头", Value: "前门"},
+		{Label: "状态", Value: "持续不可用"},
+	}, "<font color='grey'>Frigate 健康告警</font>")
+
+	payload, err := feishuBuildCardPayload("oc_test", card)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	// content must be sent as a JSON encoded string, never a nested object
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &raw); err != nil {
+		t.Fatalf("Payload is not valid JSON: %v", err)
+	}
+	if len(raw["content"]) == 0 || raw["content"][0] != '"' {
+		t.Errorf("Expected content to be encoded as a string, Got: %v", string(raw["content"]))
+	}
+
+	var message feishuMessageRequest
+	if err := json.Unmarshal(payload, &message); err != nil {
+		t.Fatalf("Unable to parse payload: %v", err)
+	}
+	if message.MsgType != "interactive" {
+		t.Errorf("Expected: interactive, Got: %v", message.MsgType)
+	}
+	if message.ReceiveID != "oc_test" {
+		t.Errorf("Expected: oc_test, Got: %v", message.ReceiveID)
+	}
+
+	var decoded feishuCard
+	if err := json.Unmarshal([]byte(message.Content), &decoded); err != nil {
+		t.Fatalf("content is not a JSON encoded card: %v", err)
+	}
+	if decoded.Schema != "2.0" {
+		t.Errorf("Expected schema 2.0, Got: %v", decoded.Schema)
+	}
+	if !decoded.Config.UpdateMulti {
+		t.Error("Expected a shared card (update_multi=true)")
+	}
+	if decoded.Header.Template != "red" {
+		t.Errorf("Expected: red, Got: %v", decoded.Header.Template)
+	}
+	if decoded.Header.Title.Tag != "plain_text" || decoded.Header.Title.Content != "Frigate Alert" {
+		t.Errorf("Unexpected title: %+v", decoded.Header.Title)
+	}
+	if len(decoded.Body.Elements) != 3 {
+		t.Fatalf("Expected: 3 elements, Got: %v", len(decoded.Body.Elements))
+	}
+	if decoded.Body.Elements[0].Tag != "markdown" ||
+		!strings.Contains(decoded.Body.Elements[0].Content, "**摄像头**：前门") {
+		t.Errorf("Unexpected fields element: %+v", decoded.Body.Elements[0])
+	}
+	if decoded.Body.Elements[1].Tag != "hr" {
+		t.Errorf("Expected a divider, Got: %+v", decoded.Body.Elements[1])
+	}
+	if decoded.Body.Elements[2].Tag != "markdown" ||
+		decoded.Body.Elements[2].Content != "<font color='grey'>Frigate 健康告警</font>" {
+		t.Errorf("Unexpected footer: %+v", decoded.Body.Elements[2])
+	}
+}
+
+func TestFeishuBuildCardRejectsOversizedMessage(t *testing.T) {
+	card := feishuBuildNoticeCard("Oversized", "red", []feishuCardField{
+		{Label: "摄像头", Value: strings.Repeat("x", feishuMaxCardBytes)},
+	}, "")
+	if _, err := feishuBuildCardPayload("oc_test", card); err == nil {
+		t.Fatal("Expected an error for a card above the Feishu limit")
+	}
+}
+
+func TestFeishuEscapeMarkdown(t *testing.T) {
+	input := "Front_Door & <Cam> *1* [x](y)\nnext"
+	expected := "Front&#95;Door &amp; &lt;Cam&gt; &#42;1&#42; &#91;x&#93;&#40;y&#41; next"
+	if got := feishuEscapeMarkdown(input); got != expected {
+		t.Errorf("Expected: %v, Got: %v", expected, got)
+	}
+}
+
+func TestFeishuSendCardUsesInteractiveMessage(t *testing.T) {
+	received := make(chan feishuMessageRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case feishuTokenPath:
+			w.Write([]byte(`{"code":0,"msg":"ok","tenant_access_token":"t-test","expire":7200}`))
+		case feishuMessagePath:
+			if got := r.URL.Query().Get("receive_id_type"); got != "chat_id" {
+				t.Errorf("Expected: chat_id, Got: %v", got)
+			}
+			var request feishuMessageRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Errorf("Unable to parse message request: %v", err)
+			}
+			received <- request
+			w.Write([]byte(`{"code":0,"msg":"ok","data":{"message_id":"om_test"}}`))
+		default:
+			t.Errorf("Unexpected request path: %v", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	profile := models.Feishu{
+		Server:    server.URL,
+		AppID:     "cli_card_test",
+		AppSecret: "secret",
+		ChatID:    "oc_test",
+	}
+	card := feishuBuildNoticeCard("Frigate Alert", "green", []feishuCardField{
+		{Label: "摄像头", Value: "前门"},
+	}, "footer")
+	if err := feishuSendCard(profile, card); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	var message feishuMessageRequest
+	select {
+	case message = <-received:
+	default:
+		t.Fatal("Message endpoint was not called")
+	}
+	if message.MsgType != "interactive" {
+		t.Errorf("Expected: interactive, Got: %v", message.MsgType)
+	}
+	if message.ReceiveID != "oc_test" {
+		t.Errorf("Expected: oc_test, Got: %v", message.ReceiveID)
+	}
+
+	var decoded feishuCard
+	if err := json.Unmarshal([]byte(message.Content), &decoded); err != nil {
+		t.Fatalf("content is not a JSON encoded card: %v", err)
+	}
+	if decoded.Header.Template != "green" {
+		t.Errorf("Expected: green, Got: %v", decoded.Header.Template)
+	}
+}
+
 func TestFeishuTextParagraphs(t *testing.T) {
 	paragraphs := feishuTextParagraphs("Line one\n\nLine two\r\nLine three\n   \n")
 	expected := 3

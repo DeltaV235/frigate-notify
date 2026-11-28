@@ -275,34 +275,72 @@ func (r *healthAlertReceiver) save() error {
 
 func sendHealthAlert(profile models.Feishu, alert models.HealthAlert, camera string) error {
 	cameraName := feishuCameraName(camera)
-	state := "持续不可用"
-	title := cameraName + " · 摄像头持续不可用"
 	if alert.Status == "resolved" {
 		// A resolved Prometheus expression can also mean missing telemetry. Require
 		// fresh frames before claiming the camera has recovered.
 		if err := confirmHealthRecovery(camera); err != nil {
 			return err
 		}
-		state = "已恢复"
-		title = cameraName + " · 摄像头已恢复"
-	}
-	text := fmt.Sprintf("摄像头：%s\n状态：%s\n开始时间：%s", cameraName, state, alert.StartsAt.Local().Format("2006-01-02 15:04:05"))
-	if alert.Status == "resolved" {
-		text += "\n解除时间：" + alert.EndsAt.Local().Format("2006-01-02 15:04:05")
-	}
-	// Alertmanager annotations can contain internal IDs and operational advice.
-	// Health messages present only the display name, state, and incident times.
-	textRunes := []rune(text)
-	if len(textRunes) > 3000 {
-		text = string(textRunes[:3000]) + "…"
-	}
-	titleRunes := []rune(title)
-	if len(titleRunes) > feishuMaxTitleRunes {
-		title = string(titleRunes[:feishuMaxTitleRunes])
 	}
 	feishuMessageMu.Lock()
 	defer feishuMessageMu.Unlock()
-	return feishuSendPost(profile, title, feishuTextParagraphs(text))
+	return feishuSendCard(profile, healthAlertCard(alert, cameraName))
+}
+
+// healthAlertCard renders a camera health notification as a Card JSON 2.0
+// message. Alertmanager annotations and internal alert names are deliberately
+// omitted: only the display name, state, and incident times are shown.
+func healthAlertCard(alert models.HealthAlert, cameraName string) feishuCard {
+	resolved := alert.Status == "resolved"
+	template := "red"
+	state := "持续不可用"
+	title := cameraName + " · 摄像头持续不可用"
+	footer := "<font color='grey'>Frigate 健康告警 · 由 Frigate-Notify 转发</font>"
+	if resolved {
+		template = "green"
+		state = "已恢复"
+		title = cameraName + " · 摄像头已恢复"
+		footer = "<font color='grey'>恢复已由 Frigate 实时帧确认 · 由 Frigate-Notify 转发</font>"
+	}
+	fields := []feishuCardField{
+		{Label: "摄像头", Value: cameraName},
+		{Label: "状态", Value: state},
+		{Label: "开始时间", Value: alert.StartsAt.Local().Format("2006-01-02 15:04:05")},
+	}
+	if resolved {
+		fields = append(fields,
+			feishuCardField{Label: "解除时间", Value: alert.EndsAt.Local().Format("2006-01-02 15:04:05")},
+			feishuCardField{Label: "持续时长", Value: feishuHumanDuration(alert.EndsAt.Sub(alert.StartsAt))},
+		)
+	}
+	return feishuBuildNoticeCard(title, template, fields, footer)
+}
+
+// feishuHumanDuration renders an incident duration in readable Chinese units.
+// Seconds are only shown when the incident is shorter than a minute.
+func feishuHumanDuration(d time.Duration) string {
+	if d <= 0 {
+		return "0 秒"
+	}
+	total := int64(d.Round(time.Second) / time.Second)
+	days := total / 86400
+	hours := total % 86400 / 3600
+	minutes := total % 3600 / 60
+	seconds := total % 60
+	var parts []string
+	if days > 0 {
+		parts = append(parts, fmt.Sprintf("%d 天", days))
+	}
+	if hours > 0 {
+		parts = append(parts, fmt.Sprintf("%d 小时", hours))
+	}
+	if minutes > 0 {
+		parts = append(parts, fmt.Sprintf("%d 分钟", minutes))
+	}
+	if len(parts) == 0 {
+		parts = append(parts, fmt.Sprintf("%d 秒", seconds))
+	}
+	return strings.Join(parts, " ")
 }
 
 func confirmHealthRecovery(camera string) error {

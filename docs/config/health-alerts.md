@@ -5,10 +5,12 @@ selected existing Feishu profiles. This receiver is disabled by default.
 Object/review filters, snapshots, clips, and timelapses are independent of these
 health notifications. No service restart or agent action is performed.
 
-Health message titles and bodies use the camera's Frigate `friendly_name`, with
-the existing display-name fallback when no friendly name is configured. They
-show the camera, status, and incident times. Alertmanager annotations and internal
-alert names are not included in Feishu health messages.
+Health messages are sent as Feishu interactive cards (Card JSON 2.0), so firing
+and recovery are visually distinct: firing uses a red header, recovery a green
+one. Card titles and fields use the camera's Frigate `friendly_name`, with the
+existing display-name fallback when no friendly name is configured. They show the
+camera, status, incident times, and the recovery duration. Alertmanager
+annotations and internal alert names are not included in Feishu health messages.
 
 ## Frigate-Notify configuration
 
@@ -39,8 +41,10 @@ alerts:
 ```
 
 The selected Feishu profiles must exist and be enabled. The receiver uses their
-app/chat settings to send rich text, independently of their event `send_text`
-setting. `exempt_cameras` matches exact, case-sensitive Frigate camera IDs, not
+app/chat settings to send interactive cards, independently of their event
+`send_text` setting. Card JSON 2.0 requires Feishu client 7.20 or later; older
+clients show the card title and an upgrade prompt instead of the fields.
+`exempt_cameras` matches exact, case-sensitive Frigate camera IDs, not
 display names, regular expressions, or prefixes. Exemptions suppress initial,
 repeat, and recovery health messages, without suppressing object/review alerts.
 When an exempt camera appears in a webhook, its existing reminder state is
