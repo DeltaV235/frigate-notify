@@ -49,8 +49,8 @@ func TestHealthAlertCardFiringAndResolved(t *testing.T) {
 	if firing.Header.Title.Content != "前门 & <测试> · 摄像头持续不可用" {
 		t.Errorf("Unexpected title: %v", firing.Header.Title.Content)
 	}
-	if len(firing.Body.Elements) != 3 {
-		t.Fatalf("Expected: 3 elements, Got: %v", len(firing.Body.Elements))
+	if len(firing.Body.Elements) != 1 {
+		t.Fatalf("Expected: 1 element, Got: %v", len(firing.Body.Elements))
 	}
 	body := firing.Body.Elements[0].Content
 	for _, expected := range []string{
@@ -65,8 +65,8 @@ func TestHealthAlertCardFiringAndResolved(t *testing.T) {
 	if strings.Contains(body, "解除时间") || strings.Contains(body, "持续时长") {
 		t.Errorf("Firing card contains recovery fields: %v", body)
 	}
-	if !strings.Contains(firing.Body.Elements[2].Content, "Frigate 健康告警") {
-		t.Errorf("Unexpected footer: %v", firing.Body.Elements[2].Content)
+	if strings.Contains(body, "Frigate 健康告警") || strings.Contains(body, "Frigate-Notify 转发") {
+		t.Errorf("Health card contains a footer: %v", body)
 	}
 
 	resolved := healthAlertCard(models.HealthAlert{
@@ -80,6 +80,9 @@ func TestHealthAlertCardFiringAndResolved(t *testing.T) {
 	if resolved.Header.Title.Content != "前门 · 摄像头已恢复" {
 		t.Errorf("Unexpected title: %v", resolved.Header.Title.Content)
 	}
+	if len(resolved.Body.Elements) != 1 {
+		t.Fatalf("Expected: 1 element, Got: %v", len(resolved.Body.Elements))
+	}
 	body = resolved.Body.Elements[0].Content
 	for _, expected := range []string{
 		"**状态**：已恢复",
@@ -91,8 +94,8 @@ func TestHealthAlertCardFiringAndResolved(t *testing.T) {
 			t.Errorf("Expected %q in card body, Got: %v", expected, body)
 		}
 	}
-	if !strings.Contains(resolved.Body.Elements[2].Content, "恢复已由 Frigate 实时帧确认") {
-		t.Errorf("Unexpected footer: %v", resolved.Body.Elements[2].Content)
+	if strings.Contains(body, "恢复已由 Frigate 实时帧确认") || strings.Contains(body, "Frigate-Notify 转发") {
+		t.Errorf("Health card contains a footer: %v", body)
 	}
 }
 

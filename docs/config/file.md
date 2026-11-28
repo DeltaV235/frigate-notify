@@ -499,6 +499,9 @@ alerts:
     Notifications are sent by a Feishu custom app. Create one in the [Feishu Open Platform](https://open.feishu.cn/app), enable the **Bot** capability, and grant it permission to upload images & files (`im:resource`) and send messages as a bot (`im:message:send_as_bot`). The bot must then be added as a member of the destination chat, otherwise sending fails with error `230002`.
 
 !!! note
+    Event alerts and review-end media are sent as Feishu interactive cards (Card JSON 2.0). Event snapshots and review previews are embedded as card images. Review videos use the card video component, which requires Feishu client 7.56 or later; older clients drop the video while keeping the text and images. Cards containing video cannot be forwarded. Card JSON 2.0 itself requires Feishu client 7.20 or later.
+
+!!! note
     `send_preview` and `send_clip` are sent after a review ends, which Frigate only reports over MQTT. Set `app.mode: reviews` and `frigate.mqtt.enabled: true` to use them.
 
 - **enabled** (Optional - Default: `false`)
@@ -522,22 +525,22 @@ alerts:
     - Required if this alerting method is enabled
 - **send_text** (Optional - Default: `false`)
     - Env: `FN_ALERTS__FEISHU__SEND_TEXT`
-    - Set to `true` to include event details as text
+    - Set to `true` to include event details as text in the notification card
 - **send_snapshot** (Optional - Default: `false`)
     - Env: `FN_ALERTS__FEISHU__SEND_SNAPSHOT`
-    - Set to `true` to attach the event snapshot image
+    - Set to `true` to attach the event snapshot image to the notification card
 - **send_preview** (Optional - Default: `false`)
     - Env: `FN_ALERTS__FEISHU__SEND_PREVIEW`
     - Set to `true` to send an animated preview covering the whole review, once the review ends
     - Requires MQTT event collection
 - **send_clip** (Optional - Default: `false`)
     - Env: `FN_ALERTS__FEISHU__SEND_CLIP`
-    - Set to `true` to send a video clip once the review ends
+    - Set to `true` to embed a video clip in the card once the review ends
     - Requires MQTT event collection
 - **clip_source** (Optional - Default: `review`)
     - Env: `FN_ALERTS__FEISHU__CLIP_SOURCE`
     - `review` sends the recording covering the entire review, `event` sends the clip of the first detection under it
-    - Review recordings larger than Feishu's 30 MB file limit are **split by time** into several segments, all attached to the same notification
+    - Review recordings larger than Feishu's 30 MB file limit are **split by time** into several segments, all attached to the same card
     - Falls back to the event clip when no part of the review recording can be sent
 - **genai_timeout** (Optional - Default: `20`)
     - Env: `FN_ALERTS__FEISHU__GENAI_TIMEOUT`

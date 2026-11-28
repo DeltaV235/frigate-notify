@@ -152,6 +152,10 @@ func feishuBlankParagraph() []feishuPostNode {
 // errFeishuNoContent means a profile produced nothing to send, which retrying cannot fix
 var errFeishuNoContent = errors.New("no Feishu content available - check send_text & send_snapshot settings")
 
+// errFeishuCardTooLarge means the card cannot be delivered, but a rich text
+// message with the same content may still fit.
+var errFeishuCardTooLarge = errors.New("Feishu card exceeds the message size limit")
+
 // feishuSendAlert builds and sends the initial notification for an event
 func feishuSendAlert(profile models.Feishu, event models.Event, snapshot io.Reader) error {
 	event = feishuEnrichEvent(event, profile)
@@ -213,9 +217,22 @@ func feishuSendAlert(profile models.Feishu, event models.Event, snapshot io.Read
 		title = renderMessage(feishuAlertTitle, event, "title", "Feishu")
 	}
 
+	card := feishuBuildAlertCard(title, paragraphs, imageKey)
+
 	feishuMessageMu.Lock()
 	defer feishuMessageMu.Unlock()
-	return feishuSendPost(profile, title, paragraphs)
+	if err := feishuSendCard(profile, card); err != nil {
+		if !feishuCardRejected(err) {
+			return err
+		}
+		log.Warn().
+			Str("event_id", event.ID).
+			Str("provider", "Feishu").
+			Err(err).
+			Msg("Unable to send Feishu alert card, falling back to a rich text message")
+		return feishuSendPost(profile, title, paragraphs)
+	}
+	return nil
 }
 
 // SendFeishuReviewEnd sends the media captured over the full duration of a review.
@@ -495,11 +512,28 @@ func feishuSendReviews(reviews []models.Review) {
 			continue
 		}
 
-		title := feishuReviewPostTitle(profile, event, description)
+		if coverKey != "" && len(clipKeys) > 0 {
+			// The first segment's cover is chosen for the whole notification, so
+			// record it on the clip before the card builder reads every segment.
+			clipKeys[0].coverKey = coverKey
+		}
+
+		title, subtitle := feishuReviewCardHeader(profile, event, description)
+		card := feishuBuildReviewCard(title, subtitle, paragraphs, gifKeys, clipKeys)
 
 		status := feishuStatus(id)
 		feishuMessageMu.Lock()
-		err := feishuSendReviewPost(profile, title, paragraphs, clipKeys, coverKey, description)
+		err := feishuSendCard(profile, card)
+		if err != nil && feishuCardRejected(err) {
+			log.Warn().
+				Str("review_id", anchor.ID).
+				Str("provider", "Feishu").
+				Int("provider_id", id).
+				Err(err).
+				Msg("Unable to send Feishu review card, falling back to a rich text message")
+			err = feishuSendReviewPost(profile, feishuReviewPostTitle(profile, event, description),
+				paragraphs, clipKeys, coverKey, description)
+		}
 		feishuMessageMu.Unlock()
 		if err != nil {
 			log.Warn().
@@ -524,16 +558,23 @@ func feishuSendReviews(reviews []models.Review) {
 	feishuFinishReviews(reviews)
 }
 
-// feishuReviewPostTitle keeps the review context alongside any GenAI title.
-func feishuReviewPostTitle(profile models.Feishu, event models.Event, description feishuDescription) string {
+// feishuReviewCardHeader returns the card title and the GenAI title, which the
+// card renders as its subtitle instead of appending it to the body.
+func feishuReviewCardHeader(profile models.Feishu, event models.Event, description feishuDescription) (string, string) {
 	var title string
 	if profile.Title != "" {
 		title = renderMessage(profile.Title, event, "title", "Feishu")
 	} else {
 		title = renderMessage(feishuReviewTitle, event, "title", "Feishu")
 	}
-	if genAITitle := strings.TrimSpace(description.Title); genAITitle != "" {
-		return title + "\n▍" + genAITitle
+	return title, strings.TrimSpace(description.Title)
+}
+
+// feishuReviewPostTitle keeps the review context alongside any GenAI title.
+func feishuReviewPostTitle(profile models.Feishu, event models.Event, description feishuDescription) string {
+	title, subtitle := feishuReviewCardHeader(profile, event, description)
+	if subtitle != "" {
+		return title + "\n▍" + subtitle
 	}
 	return title
 }
@@ -1271,11 +1312,14 @@ type feishuCardConfig struct {
 	// recipient within 14 days. Health notices do not update cards today, but
 	// keeping the flag explicit leaves that option open.
 	UpdateMulti bool `json:"update_multi"`
+	// Video cards cannot be forwarded, so they must opt out explicitly.
+	EnableForward *bool `json:"enable_forward,omitempty"`
 }
 
 type feishuCardHeader struct {
-	Title    feishuCardText `json:"title"`
-	Template string         `json:"template"`
+	Title    feishuCardText  `json:"title"`
+	Subtitle *feishuCardText `json:"subtitle,omitempty"`
+	Template string          `json:"template"`
 }
 
 type feishuCardText struct {
@@ -1288,8 +1332,18 @@ type feishuCardBody struct {
 }
 
 type feishuCardElement struct {
-	Tag     string `json:"tag"`
-	Content string `json:"content,omitempty"`
+	Tag       string           `json:"tag"`
+	Content   string           `json:"content,omitempty"`
+	ImgKey    string           `json:"img_key,omitempty"`
+	Alt       *feishuCardText  `json:"alt,omitempty"`
+	ScaleType string           `json:"scale_type,omitempty"`
+	FileKey   string           `json:"file_key,omitempty"`
+	Cover     *feishuCardCover `json:"cover,omitempty"`
+	Fallback  any              `json:"fallback,omitempty"`
+}
+
+type feishuCardCover struct {
+	ImgKey string `json:"img_key"`
 }
 
 // feishuCardField is one label/value row in a notice card.
@@ -1298,33 +1352,185 @@ type feishuCardField struct {
 	Value string
 }
 
+// feishuBuildCard assembles a Card JSON 2.0 message. Cards carrying video
+// elements must opt out of forwarding, otherwise Feishu rejects them.
+func feishuBuildCard(title, subtitle, template string, elements []feishuCardElement) feishuCard {
+	config := feishuCardConfig{UpdateMulti: true}
+	if slices.ContainsFunc(elements, func(element feishuCardElement) bool {
+		return element.Tag == "video"
+	}) {
+		disabled := false
+		config.EnableForward = &disabled
+	}
+	header := feishuCardHeader{
+		Title: feishuCardText{
+			Tag:     "plain_text",
+			Content: truncateRunes(feishuSingleLine(title), feishuMaxTitleRunes),
+		},
+		Template: template,
+	}
+	if subtitle = feishuSingleLine(subtitle); subtitle != "" {
+		header.Subtitle = &feishuCardText{
+			Tag:     "plain_text",
+			Content: truncateRunes(subtitle, feishuMaxTitleRunes),
+		}
+	}
+	if header.Title.Content == "" {
+		header.Title.Content = "Frigate Alert"
+	}
+	return feishuCard{
+		Schema: "2.0",
+		Config: config,
+		Header: header,
+		Body:   feishuCardBody{Elements: elements},
+	}
+}
+
 // feishuBuildNoticeCard renders label/value rows as a static Card JSON 2.0
 // message. Values are escaped so that camera names containing Markdown syntax
 // cannot change the card layout.
-func feishuBuildNoticeCard(title, template string, fields []feishuCardField, footer string) feishuCard {
+func feishuBuildNoticeCard(title, template string, fields []feishuCardField) feishuCard {
 	lines := make([]string, 0, len(fields))
 	for _, field := range fields {
 		lines = append(lines, fmt.Sprintf("**%s**：%s", field.Label, feishuEscapeMarkdown(field.Value)))
 	}
-	elements := []feishuCardElement{{
+	return feishuBuildCard(title, "", template, []feishuCardElement{{
 		Tag:     "markdown",
 		Content: strings.Join(lines, "<br>"),
-	}}
-	if footer != "" {
-		elements = append(elements,
-			feishuCardElement{Tag: "hr"},
-			feishuCardElement{Tag: "markdown", Content: footer},
-		)
+	}})
+}
+
+// feishuBuildAlertCard renders an initial event alert as a card. The snapshot is
+// passed as an image key which feishuSendAlert has already uploaded.
+func feishuBuildAlertCard(title string, paragraphs [][]feishuPostNode, imageKey string) feishuCard {
+	var elements []feishuCardElement
+	if text := feishuPostText(paragraphs); text != "" {
+		elements = append(elements, feishuCardMarkdown(text))
 	}
-	return feishuCard{
-		Schema: "2.0",
-		Config: feishuCardConfig{UpdateMulti: true},
-		Header: feishuCardHeader{
-			Title:    feishuCardText{Tag: "plain_text", Content: truncateRunes(title, feishuMaxTitleRunes)},
-			Template: template,
-		},
-		Body: feishuCardBody{Elements: elements},
+	if imageKey != "" {
+		elements = append(elements, feishuCardImage(imageKey, title))
 	}
+	return feishuBuildCard(title, "", "blue", elements)
+}
+
+// feishuBuildReviewCard renders review text, preview images and every video
+// segment as one card. feishuBuildCard opts the card out of forwarding when a
+// video is present.
+func feishuBuildReviewCard(title, subtitle string, paragraphs [][]feishuPostNode,
+	gifKeys []string, clips []feishuClip) feishuCard {
+	var elements []feishuCardElement
+	if text := feishuPostText(paragraphs); text != "" {
+		elements = append(elements, feishuCardMarkdown(text))
+	}
+	for _, key := range gifKeys {
+		elements = append(elements, feishuCardImage(key, "事件预览"))
+	}
+	merged := len(clips) > 0 && slices.ContainsFunc(clips, func(clip feishuClip) bool {
+		return clip.camera != clips[0].camera
+	})
+	for i, clip := range clips {
+		if clip.fileKey == "" {
+			continue
+		}
+		if len(clips) > 1 || merged {
+			elements = append(elements, feishuCardMarkdown(feishuClipCardLabel(clip, i+1, len(clips))))
+		}
+		elements = append(elements, feishuCardVideo(clip.fileKey, clip.coverKey))
+	}
+	if len(elements) == 0 {
+		// A title-only GenAI description can leave no body content. Keep the card
+		// valid with a short line rather than sending an empty body.
+		elements = append(elements, feishuCardMarkdown("事件回顾"))
+	}
+	return feishuBuildCard(title, subtitle, "blue", elements)
+}
+
+// feishuClipCardLabel labels a video segment when a review carries more than one
+// clip, or when the notification combines several cameras.
+func feishuClipCardLabel(clip feishuClip, index, total int) string {
+	camera := feishuCameraName(clip.camera)
+	if camera == "" {
+		camera = clip.camera
+	}
+	label := "▍" + camera
+	if total > 1 {
+		label += fmt.Sprintf("（%d/%d）", index, total)
+	}
+	return label
+}
+
+func feishuCardMarkdown(text string) feishuCardElement {
+	return feishuCardElement{Tag: "markdown", Content: feishuMarkdownText(text)}
+}
+
+// feishuCardImage builds an image element. Card JSON 2.0 requires the alt text.
+func feishuCardImage(imgKey, alt string) feishuCardElement {
+	alt = feishuSingleLine(alt)
+	if alt == "" {
+		alt = "事件图片"
+	}
+	return feishuCardElement{
+		Tag:       "img",
+		ImgKey:    imgKey,
+		Alt:       &feishuCardText{Tag: "plain_text", Content: alt},
+		ScaleType: "fit_horizontal",
+	}
+}
+
+// feishuCardVideo builds a video element. Older clients drop the video rather
+// than showing an upgrade placeholder in the middle of the review card.
+func feishuCardVideo(fileKey, coverKey string) feishuCardElement {
+	video := feishuCardElement{Tag: "video", FileKey: fileKey, Fallback: "drop"}
+	if coverKey != "" {
+		video.Cover = &feishuCardCover{ImgKey: coverKey}
+	}
+	return video
+}
+
+// feishuPostText flattens the text nodes of rich text paragraphs, so the same
+// rendered template can be used in a card. Image and video nodes are ignored.
+func feishuPostText(paragraphs [][]feishuPostNode) string {
+	var lines []string
+	for _, paragraph := range paragraphs {
+		var parts []string
+		for _, node := range paragraph {
+			if node.Tag == "text" && node.Text != "" {
+				parts = append(parts, node.Text)
+			}
+		}
+		if len(parts) > 0 {
+			line := strings.Join(parts, "")
+			if strings.TrimSpace(line) != "" {
+				lines = append(lines, line)
+			}
+		}
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+// feishuMarkdownText escapes literal text for a card markdown element and turns
+// line breaks into explicit <br> separators so they survive rendering.
+func feishuMarkdownText(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	lines := strings.Split(text, "\n")
+	escaped := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		escaped = append(escaped, feishuEscapeMarkdown(line))
+	}
+	return strings.Join(escaped, "<br>")
+}
+
+// feishuSingleLine keeps card titles to one line. Titles are plain text, so any
+// Markdown or newlines in a custom title are not interpreted.
+func feishuSingleLine(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	if newline := strings.IndexByte(text, '\n'); newline >= 0 {
+		text = text[:newline]
+	}
+	return strings.TrimSpace(text)
 }
 
 // feishuMarkdownEscaper escapes characters which Card Markdown treats as syntax.
@@ -1351,6 +1557,14 @@ var feishuMarkdownEscaper = strings.NewReplacer(
 
 func feishuEscapeMarkdown(input string) string {
 	return feishuMarkdownEscaper.Replace(input)
+}
+
+// feishuCardRejected reports whether Feishu definitively rejected the card. Only
+// then may the caller retry as a rich text message: an ambiguous transport error
+// might mean the card was delivered already, and retrying would duplicate it.
+func feishuCardRejected(err error) bool {
+	var apiErr *feishuAPIError
+	return errors.As(err, &apiErr) || errors.Is(err, errFeishuCardTooLarge)
 }
 
 // feishuSendCard sends an interactive card to the configured chat.
@@ -1386,7 +1600,7 @@ func feishuBuildCardPayload(chatID string, card feishuCard) ([]byte, error) {
 		return nil, err
 	}
 	if len(payload) > feishuMaxCardBytes {
-		return nil, fmt.Errorf("Feishu card message is %d bytes, above the %d byte limit", len(payload), feishuMaxCardBytes)
+		return nil, fmt.Errorf("%w: %d bytes, above the %d byte limit", errFeishuCardTooLarge, len(payload), feishuMaxCardBytes)
 	}
 	return payload, nil
 }

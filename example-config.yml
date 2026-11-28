@@ -191,6 +191,8 @@ alerts:
     app_secret:
     # Chat ID to send notifications to (starts with oc_). The bot must be a member of this chat
     chat_id:
+    # Notifications are sent as interactive cards (Feishu 7.20+)
+    # Review videos require Feishu 7.56+ and cannot be forwarded
     # Include event details as text in notifications
     send_text: true
     # Attach the event snapshot to notifications

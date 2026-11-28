@@ -9,7 +9,7 @@ Custom message templates can be defined by configuring the `template` section of
 By default, Frigate-Notify includes a few templates that it uses for building notification messages: [HTML](https://github.com/0x2142/frigate-notify/blob/main/templates/html.template), [Plaintext](https://github.com/0x2142/frigate-notify/blob/main/templates/plaintext.template), [Markdown](https://github.com/0x2142/frigate-notify/blob/main/templates/markdown.template), and [Feishu](https://github.com/0x2142/frigate-notify/blob/main/templates/feishu.template). All of these are the same message contents, but formatted differently for different notification providers. As you define your own custom templates, it may be helpful to reference these.
 
 !!! note
-    Each built-in template is also available as a keyword for the `template` setting: `html`, `plaintext`, `markdown`, and `feishu`. The Feishu template is used by the Feishu provider by default, since Feishu renders messages as rich text rather than plain text.
+    Each built-in template is also available as a keyword for the `template` setting: `html`, `plaintext`, `markdown`, and `feishu`. The Feishu template is used by the Feishu provider by default, since Feishu renders messages as interactive cards rather than plain text. The rendered template is shown as literal text inside the card, so Markdown characters in event data are escaped rather than interpreted.
 
 !!! note
     Each notification provider has it's own supported/unsupported formats, so be sure to check before defining a custom template.

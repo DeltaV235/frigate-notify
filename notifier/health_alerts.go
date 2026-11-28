@@ -295,12 +295,10 @@ func healthAlertCard(alert models.HealthAlert, cameraName string) feishuCard {
 	template := "red"
 	state := "持续不可用"
 	title := cameraName + " · 摄像头持续不可用"
-	footer := "<font color='grey'>Frigate 健康告警 · 由 Frigate-Notify 转发</font>"
 	if resolved {
 		template = "green"
 		state = "已恢复"
 		title = cameraName + " · 摄像头已恢复"
-		footer = "<font color='grey'>恢复已由 Frigate 实时帧确认 · 由 Frigate-Notify 转发</font>"
 	}
 	fields := []feishuCardField{
 		{Label: "摄像头", Value: cameraName},
@@ -313,7 +311,7 @@ func healthAlertCard(alert models.HealthAlert, cameraName string) feishuCard {
 			feishuCardField{Label: "持续时长", Value: feishuHumanDuration(alert.EndsAt.Sub(alert.StartsAt))},
 		)
 	}
-	return feishuBuildNoticeCard(title, template, fields, footer)
+	return feishuBuildNoticeCard(title, template, fields)
 }
 
 // feishuHumanDuration renders an incident duration in readable Chinese units.

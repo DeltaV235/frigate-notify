@@ -11,6 +11,7 @@ one. Card titles and fields use the camera's Frigate `friendly_name`, with the
 existing display-name fallback when no friendly name is configured. They show the
 camera, status, incident times, and the recovery duration. Alertmanager
 annotations and internal alert names are not included in Feishu health messages.
+The card contains only its title and fields; no footer is added.
 
 ## Frigate-Notify configuration
 

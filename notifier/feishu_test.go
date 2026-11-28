@@ -3,6 +3,7 @@ package notifier
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -169,7 +170,7 @@ func TestFeishuBuildCardPayload(t *testing.T) {
 	card := feishuBuildNoticeCard("Frigate Alert", "red", []feishuCardField{
 		{Label: "摄像头", Value: "前门"},
 		{Label: "状态", Value: "持续不可用"},
-	}, "<font color='grey'>Frigate 健康告警</font>")
+	})
 
 	payload, err := feishuBuildCardPayload("oc_test", card)
 	if err != nil {
@@ -206,34 +207,195 @@ func TestFeishuBuildCardPayload(t *testing.T) {
 	if !decoded.Config.UpdateMulti {
 		t.Error("Expected a shared card (update_multi=true)")
 	}
+	if decoded.Config.EnableForward != nil {
+		t.Error("Expected forwarding to keep its default for a card without video")
+	}
 	if decoded.Header.Template != "red" {
 		t.Errorf("Expected: red, Got: %v", decoded.Header.Template)
 	}
 	if decoded.Header.Title.Tag != "plain_text" || decoded.Header.Title.Content != "Frigate Alert" {
 		t.Errorf("Unexpected title: %+v", decoded.Header.Title)
 	}
-	if len(decoded.Body.Elements) != 3 {
-		t.Fatalf("Expected: 3 elements, Got: %v", len(decoded.Body.Elements))
+	if len(decoded.Body.Elements) != 1 {
+		t.Fatalf("Expected: 1 element, Got: %v", len(decoded.Body.Elements))
 	}
 	if decoded.Body.Elements[0].Tag != "markdown" ||
 		!strings.Contains(decoded.Body.Elements[0].Content, "**摄像头**：前门") {
 		t.Errorf("Unexpected fields element: %+v", decoded.Body.Elements[0])
-	}
-	if decoded.Body.Elements[1].Tag != "hr" {
-		t.Errorf("Expected a divider, Got: %+v", decoded.Body.Elements[1])
-	}
-	if decoded.Body.Elements[2].Tag != "markdown" ||
-		decoded.Body.Elements[2].Content != "<font color='grey'>Frigate 健康告警</font>" {
-		t.Errorf("Unexpected footer: %+v", decoded.Body.Elements[2])
 	}
 }
 
 func TestFeishuBuildCardRejectsOversizedMessage(t *testing.T) {
 	card := feishuBuildNoticeCard("Oversized", "red", []feishuCardField{
 		{Label: "摄像头", Value: strings.Repeat("x", feishuMaxCardBytes)},
-	}, "")
-	if _, err := feishuBuildCardPayload("oc_test", card); err == nil {
+	})
+	_, err := feishuBuildCardPayload("oc_test", card)
+	if err == nil {
 		t.Fatal("Expected an error for a card above the Feishu limit")
+	}
+	if !errors.Is(err, errFeishuCardTooLarge) {
+		t.Errorf("Expected errFeishuCardTooLarge, Got: %v", err)
+	}
+}
+
+func TestFeishuCardRejected(t *testing.T) {
+	if !feishuCardRejected(&feishuAPIError{Code: 230099, Msg: "bad card"}) {
+		t.Error("Expected a Feishu API error to allow a rich text fallback")
+	}
+	if !feishuCardRejected(errFeishuCardTooLarge) {
+		t.Error("Expected an oversized card to allow a rich text fallback")
+	}
+	if feishuCardRejected(errors.New("connection reset")) {
+		t.Error("Expected an ambiguous transport error to avoid a duplicate fallback")
+	}
+}
+
+func TestFeishuBuildAlertCard(t *testing.T) {
+	paragraphs := [][]feishuPostNode{
+		{{Tag: "text", Text: "检测到 人\n时间：2026-11-28 22:30:00"}},
+		feishuBlankParagraph(),
+		{{Tag: "img", ImageKey: "img_v2_snapshot"}},
+	}
+	card := feishuBuildAlertCard("前门 · 检测到 人", paragraphs, "img_v2_snapshot")
+
+	if card.Header.Template != "blue" {
+		t.Errorf("Expected: blue, Got: %v", card.Header.Template)
+	}
+	if card.Header.Title.Content != "前门 · 检测到 人" {
+		t.Errorf("Unexpected title: %v", card.Header.Title.Content)
+	}
+	if card.Header.Subtitle != nil {
+		t.Errorf("Expected no subtitle, Got: %+v", card.Header.Subtitle)
+	}
+	if card.Config.EnableForward != nil {
+		t.Error("Expected forwarding to keep its default for an alert without video")
+	}
+	if len(card.Body.Elements) != 2 {
+		t.Fatalf("Expected: 2 elements, Got: %v", len(card.Body.Elements))
+	}
+	text := card.Body.Elements[0]
+	if text.Tag != "markdown" || text.Content != "检测到 人<br>时间：2026-11-28 22:30:00" {
+		t.Errorf("Unexpected text element: %+v", text)
+	}
+	image := card.Body.Elements[1]
+	if image.Tag != "img" || image.ImgKey != "img_v2_snapshot" {
+		t.Errorf("Unexpected image element: %+v", image)
+	}
+	if image.Alt == nil || image.Alt.Content != "前门 · 检测到 人" {
+		t.Errorf("Unexpected image alt text: %+v", image.Alt)
+	}
+	if image.ScaleType != "fit_horizontal" {
+		t.Errorf("Expected: fit_horizontal, Got: %v", image.ScaleType)
+	}
+	encoded, err := json.Marshal(card)
+	if err != nil {
+		t.Fatalf("Unable to marshal alert card: %v", err)
+	}
+	for _, expected := range []string{`"scale_type":"fit_horizontal"`, `"img_key":"img_v2_snapshot"`} {
+		if !strings.Contains(string(encoded), expected) {
+			t.Errorf("Expected %s in encoded card, Got: %s", expected, encoded)
+		}
+	}
+}
+
+func TestFeishuBuildReviewCard(t *testing.T) {
+	// Seed the name cache, so labels do not reach out to Frigate
+	feishuNameMu.Lock()
+	previousZones, previousCameras, previousLoaded := feishuZoneNames, feishuCameraNames, feishuNamesLoaded
+	feishuZoneNames = map[string]string{}
+	feishuCameraNames = map[string]string{"cam_a": "前门", "cam_b": "后门"}
+	feishuNamesLoaded = time.Now()
+	feishuNameMu.Unlock()
+	t.Cleanup(func() {
+		feishuNameMu.Lock()
+		feishuZoneNames, feishuCameraNames, feishuNamesLoaded = previousZones, previousCameras, previousLoaded
+		feishuNameMu.Unlock()
+	})
+
+	paragraphs := [][]feishuPostNode{{{Tag: "text", Text: "有人经过"}}}
+	gifKeys := []string{"img_v2_preview"}
+	clips := []feishuClip{
+		{fileKey: "file_v2_a", camera: "cam_a", coverKey: "img_v2_cover_a"},
+		{fileKey: "file_v2_b", camera: "cam_b", coverKey: "img_v2_cover_b"},
+	}
+	card := feishuBuildReviewCard("前门 · 事件回顾", "有人经过", paragraphs, gifKeys, clips)
+
+	if card.Header.Template != "blue" {
+		t.Errorf("Expected: blue, Got: %v", card.Header.Template)
+	}
+	if card.Header.Title.Content != "前门 · 事件回顾" {
+		t.Errorf("Unexpected title: %v", card.Header.Title.Content)
+	}
+	if card.Header.Subtitle == nil || card.Header.Subtitle.Content != "有人经过" {
+		t.Errorf("Unexpected subtitle: %+v", card.Header.Subtitle)
+	}
+	if card.Config.EnableForward == nil || *card.Config.EnableForward {
+		t.Error("Expected a video card to disable forwarding")
+	}
+	if len(card.Body.Elements) != 6 {
+		t.Fatalf("Expected: 6 elements, Got: %v", len(card.Body.Elements))
+	}
+	if card.Body.Elements[0].Tag != "markdown" || card.Body.Elements[0].Content != "有人经过" {
+		t.Errorf("Unexpected text element: %+v", card.Body.Elements[0])
+	}
+	preview := card.Body.Elements[1]
+	if preview.Tag != "img" || preview.ImgKey != "img_v2_preview" || preview.Alt == nil || preview.Alt.Content != "事件预览" {
+		t.Errorf("Unexpected preview element: %+v", preview)
+	}
+	if label := card.Body.Elements[2]; label.Tag != "markdown" ||
+		!strings.Contains(label.Content, "前门") || !strings.Contains(label.Content, "1/2") {
+		t.Errorf("Unexpected first clip label: %+v", label)
+	}
+	first := card.Body.Elements[3]
+	if first.Tag != "video" || first.FileKey != "file_v2_a" || first.Fallback != "drop" {
+		t.Errorf("Unexpected first video: %+v", first)
+	}
+	if first.Cover == nil || first.Cover.ImgKey != "img_v2_cover_a" {
+		t.Errorf("Unexpected first video cover: %+v", first.Cover)
+	}
+	if label := card.Body.Elements[4]; label.Tag != "markdown" ||
+		!strings.Contains(label.Content, "后门") || !strings.Contains(label.Content, "2/2") {
+		t.Errorf("Unexpected second clip label: %+v", label)
+	}
+	second := card.Body.Elements[5]
+	if second.Tag != "video" || second.FileKey != "file_v2_b" {
+		t.Errorf("Unexpected second video: %+v", second)
+	}
+	if second.Cover == nil || second.Cover.ImgKey != "img_v2_cover_b" {
+		t.Errorf("Unexpected second video cover: %+v", second.Cover)
+	}
+	encoded, err := json.Marshal(card)
+	if err != nil {
+		t.Fatalf("Unable to marshal review card: %v", err)
+	}
+	for _, expected := range []string{
+		`"enable_forward":false`,
+		`"fallback":"drop"`,
+		`"file_key":"file_v2_a"`,
+		`"img_key":"img_v2_cover_a"`,
+	} {
+		if !strings.Contains(string(encoded), expected) {
+			t.Errorf("Expected %s in encoded card, Got: %s", expected, encoded)
+		}
+	}
+}
+
+func TestFeishuMarkdownText(t *testing.T) {
+	input := "第一行\n第二行 *literal*\n\n第三行 [x](y)"
+	expected := "第一行<br>第二行 &#42;literal&#42;<br>第三行 &#91;x&#93;&#40;y&#41;"
+	if got := feishuMarkdownText(input); got != expected {
+		t.Errorf("Expected: %v, Got: %v", expected, got)
+	}
+}
+
+func TestFeishuPostText(t *testing.T) {
+	paragraphs := [][]feishuPostNode{
+		{{Tag: "text", Text: "第一行"}},
+		{{Tag: "text", Text: " "}, {Tag: "img", ImageKey: "img_v2_ignored"}},
+		{{Tag: "text", Text: "第二行"}},
+	}
+	if got := feishuPostText(paragraphs); got != "第一行\n第二行" {
+		t.Errorf("Expected: %q, Got: %q", "第一行\n第二行", got)
 	}
 }
 
@@ -275,7 +437,7 @@ func TestFeishuSendCardUsesInteractiveMessage(t *testing.T) {
 	}
 	card := feishuBuildNoticeCard("Frigate Alert", "green", []feishuCardField{
 		{Label: "摄像头", Value: "前门"},
-	}, "footer")
+	})
 	if err := feishuSendCard(profile, card); err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
