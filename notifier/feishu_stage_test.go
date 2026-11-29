@@ -121,10 +121,25 @@ func TestFeishuMergeStageOneEditsNewestAndRecallsOld(t *testing.T) {
 	}
 }
 
+func TestFeishuStageOneTextMergesCameras(t *testing.T) {
+	members := []feishuStageOneMember{
+		{Camera: "cam_a", CameraName: "前门", Labels: "人", Zones: "zone_a", Time: "10:00", StartTime: 100},
+		{Camera: "cam_b", CameraName: "后门", Labels: "人、车", Zones: "zone_b", Time: "10:01", StartTime: 101},
+	}
+	text := feishuStageOneText(members)
+	expected := "检测到：人、车\n区域：zone_a、zone_b\n时间：10:00"
+	if text != expected {
+		t.Errorf("Expected: %q, Got: %q", expected, text)
+	}
+	if strings.Contains(text, "前门") || strings.Contains(text, "后门") {
+		t.Errorf("Expected no camera names, Got: %v", text)
+	}
+}
+
 func TestFeishuStageTwoStyleAndBody(t *testing.T) {
 	stage := feishuStageOne{
 		Title: "前门 / 后门 · 检测到 人",
-		Text:  "前门：检测到 人｜区域：zone_a｜时间：10:00\n后门：检测到 人｜区域：zone_b｜时间：10:01",
+		Text:  "检测到：人\n区域：zone_a、zone_b\n时间：10:00",
 	}
 	reviews := []models.Review{{ID: "a", StartTime: 100, EndTime: 175}}
 
@@ -137,10 +152,13 @@ func TestFeishuStageTwoStyleAndBody(t *testing.T) {
 		t.Errorf("Unexpected level 1 style: %v %q", template, prefix)
 	}
 	body := feishuStageTwoBody(stage, description, reviews)
-	for _, expected := range []string{"前门：检测到 人", "持续时间：", "置信度：97%", "AI 描述：两名人员", "其他关注：侧门未关"} {
+	for _, expected := range []string{"检测到：人", "区域：zone_a、zone_b", "时间：10:00", "持续时间：", "置信度：97%", "AI 描述：两名人员", "其他关注：侧门未关"} {
 		if !strings.Contains(body, expected) {
 			t.Errorf("Expected %q in body, Got: %v", expected, body)
 		}
+	}
+	if strings.Contains(body, "前门") || strings.Contains(body, "后门") {
+		t.Errorf("Expected no camera names in the body, Got: %v", body)
 	}
 
 	description.ThreatLevel = 2
@@ -177,7 +195,7 @@ func TestFeishuBuildStageTwoCard(t *testing.T) {
 		{fileKey: "file_b", camera: "cam_b", coverKey: "cover_b"},
 	}
 	card := feishuBuildStageTwoCard("⚠️ 需人工审核 · 前门 / 后门 · 检测到 人",
-		"两名人员在院内活动", "orange", "前门：检测到 人\n置信度：97%",
+		"两名人员在院内活动", "orange", "检测到：人\n置信度：97%",
 		[]string{"img_snap"}, []string{"img_gif"}, clips)
 	if card.Header.Template != "orange" || card.Header.Subtitle == nil ||
 		card.Header.Subtitle.Content != "两名人员在院内活动" {

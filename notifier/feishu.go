@@ -225,8 +225,13 @@ func feishuSendAlert(profile models.Feishu, event models.Event, snapshot io.Read
 		title = renderMessage(feishuAlertTitle, event, "title", "Feishu")
 	}
 
-	stageOne := feishuStageOneFromAlert(title, feishuPostText(paragraphs), imageKey, event, profile.ChatID)
-	card := feishuBuildAlertCard(title, paragraphs, imageKey)
+	member := feishuStageOneMemberFromEvent(event, imageKey)
+	stageText := ""
+	if profile.SendText {
+		stageText = feishuStageOneText([]feishuStageOneMember{member})
+	}
+	stageOne := feishuStageOneFromAlert(title, stageText, imageKey, event, profile.ChatID)
+	card := feishuBuildAlertCard(title, stageText, imageKey)
 
 	feishuMessageMu.Lock()
 	defer feishuMessageMu.Unlock()
@@ -528,8 +533,11 @@ func feishuSendReviews(reviews []models.Review) {
 		}
 
 		stageOne, staleIDs := feishuCombineStageOnes(feishuStageOneInfos(members, id))
-		if strings.TrimSpace(stageOne.Text) == "" && !feishuDescriptionUseful(description) {
-			stageOne.Text = feishuPostText(paragraphs)
+		if strings.TrimSpace(stageOne.Text) == "" {
+			stageOne.Text = feishuStageOneText(stageOne.Members)
+		}
+		if strings.TrimSpace(stageOne.Text) == "" {
+			stageOne.Text = feishuStageOneText([]feishuStageOneMember{feishuStageOneMemberFromEvent(event, "")})
 		}
 		title := stageOne.Title
 		if title == "" {
@@ -1570,62 +1578,20 @@ func feishuBuildNoticeCard(title, template string, fields []feishuCardField) fei
 }
 
 // feishuBuildAlertCard renders an initial event alert as a card. The snapshot is
-// passed as an image key which feishuSendAlert has already uploaded.
-func feishuBuildAlertCard(title string, paragraphs [][]feishuPostNode, imageKey string) feishuCard {
-	var elements []feishuCardElement
-	if text := feishuPostText(paragraphs); text != "" {
-		elements = append(elements, feishuCardMarkdown(text))
-	}
+// passed as an image key which feishuSendAlert has already uploaded. The body is
+// a merged detection summary, not a camera name.
+func feishuBuildAlertCard(title, text, imageKey string) feishuCard {
+	var images []string
 	if imageKey != "" {
-		elements = append(elements, feishuCardImage(imageKey, title))
+		images = append(images, imageKey)
 	}
-	return feishuBuildCard(title, "", "blue", elements)
-}
-
-// feishuBuildReviewCard renders review text, preview images and every video
-// segment as one card. feishuBuildCard opts the card out of forwarding when a
-// video is present.
-func feishuBuildReviewCard(title, subtitle string, paragraphs [][]feishuPostNode,
-	gifKeys []string, clips []feishuClip) feishuCard {
-	var elements []feishuCardElement
-	if text := feishuPostText(paragraphs); text != "" {
-		elements = append(elements, feishuCardMarkdown(text))
-	}
-	for _, key := range gifKeys {
-		elements = append(elements, feishuCardImage(key, "事件预览"))
-	}
-	merged := len(clips) > 0 && slices.ContainsFunc(clips, func(clip feishuClip) bool {
-		return clip.camera != clips[0].camera
-	})
-	for i, clip := range clips {
-		if clip.fileKey == "" {
-			continue
-		}
-		if len(clips) > 1 || merged {
-			elements = append(elements, feishuCardMarkdown(feishuClipCardLabel(clip, i+1, len(clips))))
-		}
-		elements = append(elements, feishuCardVideo(clip.fileKey, clip.coverKey))
-	}
-	if len(elements) == 0 {
-		// A title-only GenAI description can leave no body content. Keep the card
-		// valid with a short line rather than sending an empty body.
-		elements = append(elements, feishuCardMarkdown("事件回顾"))
-	}
-	return feishuBuildCard(title, subtitle, "blue", elements)
+	return feishuBuildStageOneCard(title, text, images)
 }
 
 // feishuClipCardLabel labels a video segment when a review carries more than one
-// clip, or when the notification combines several cameras.
-func feishuClipCardLabel(clip feishuClip, index, total int) string {
-	camera := feishuCameraName(clip.camera)
-	if camera == "" {
-		camera = clip.camera
-	}
-	label := "▍" + camera
-	if total > 1 {
-		label += fmt.Sprintf("（%d/%d）", index, total)
-	}
-	return label
+// clip. Camera names are intentionally omitted from the body.
+func feishuClipCardLabel(index, total int) string {
+	return fmt.Sprintf("▍片段 %d/%d", index, total)
 }
 
 func feishuCardMarkdown(text string) feishuCardElement {

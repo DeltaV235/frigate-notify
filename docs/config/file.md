@@ -602,7 +602,7 @@ alerts:
     - Title value can utilize [template variables](./templates.md#available-variables)
 - **template** (Optional)
     - Env: `FN_ALERTS__FEISHU__TEMPLATE`
-    - Optionally specify a custom notification template
+    - Optional template for the rich-text fallback when a card is rejected; normal notifications use the structured card body
     - For more information on template syntax, see [Alert Templates](./templates.md#alert-templates)
 - **latitude**, **longitude** (Optional)
     - Shared coordinates for the profile's timelapse tasks; required when a task's trigger or period uses sunrise/sunset

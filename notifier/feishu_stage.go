@@ -57,39 +57,40 @@ func feishuStageOneFromAlert(title, text, imageKey string, event models.Event, c
 	return info
 }
 
-func feishuStageOneLine(member feishuStageOneMember) string {
-	name := member.CameraName
-	if name == "" {
-		name = member.Camera
-	}
-	var parts []string
-	if strings.TrimSpace(member.Labels) != "" {
-		parts = append(parts, "检测到 "+member.Labels)
-	}
-	if strings.TrimSpace(member.Zones) != "" {
-		parts = append(parts, "区域："+member.Zones)
-	}
-	if strings.TrimSpace(member.Time) != "" {
-		parts = append(parts, "时间："+member.Time)
-	}
-	if len(parts) == 0 {
-		return name
-	}
-	return name + "：" + strings.Join(parts, "｜")
+func feishuSplitLabels(list string) []string {
+	return splitList(strings.ReplaceAll(list, "、", ","))
 }
 
 func feishuStageOneText(members []feishuStageOneMember) string {
-	lines := make([]string, 0, len(members))
-	for _, member := range members {
-		if line := feishuStageOneLine(member); line != "" {
-			lines = append(lines, line)
+	var labels, zones []string
+	var earliest *feishuStageOneMember
+	for i := range members {
+		member := &members[i]
+		for _, label := range feishuSplitLabels(member.Labels) {
+			if label != "" && !slices.Contains(labels, label) {
+				labels = append(labels, label)
+			}
+		}
+		for _, zone := range feishuSplitLabels(member.Zones) {
+			if zone != "" && !slices.Contains(zones, zone) {
+				zones = append(zones, zone)
+			}
+		}
+		if earliest == nil || member.StartTime < earliest.StartTime {
+			earliest = member
 		}
 	}
+	var lines []string
+	if len(labels) > 0 {
+		lines = append(lines, "检测到："+strings.Join(labels, "、"))
+	}
+	if len(zones) > 0 {
+		lines = append(lines, "区域："+strings.Join(zones, "、"))
+	}
+	if earliest != nil && strings.TrimSpace(earliest.Time) != "" {
+		lines = append(lines, "时间："+earliest.Time)
+	}
 	return strings.Join(lines, "\n")
-}
-
-func feishuSplitLabels(list string) []string {
-	return splitList(strings.ReplaceAll(list, "、", ","))
 }
 
 func feishuStageOneTitle(members []feishuStageOneMember) string {
@@ -134,24 +135,30 @@ func feishuSortStageOneMembers(members []feishuStageOneMember) {
 	})
 }
 
-// feishuBuildMergedStageOneCard renders one line and one snapshot per camera, so
-// the merged card still identifies which camera saw what.
-func feishuBuildMergedStageOneCard(info feishuStageOne) feishuCard {
-	members := slices.Clone(info.Members)
-	feishuSortStageOneMembers(members)
+// feishuBuildStageOneCard renders the merged detection summary once, followed by
+// every camera snapshot. Camera names are intentionally absent from the body.
+func feishuBuildStageOneCard(title, text string, images []string) feishuCard {
 	var elements []feishuCardElement
-	for _, member := range members {
-		if line := feishuStageOneLine(member); line != "" {
-			elements = append(elements, feishuCardMarkdown(line))
-		}
-		if member.ImageKey != "" {
-			elements = append(elements, feishuCardImage(member.ImageKey, member.CameraName))
+	if body := strings.TrimSpace(text); body != "" {
+		elements = append(elements, feishuCardMarkdown(body))
+	}
+	for _, image := range images {
+		if image != "" {
+			elements = append(elements, feishuCardImage(image, "事件快照"))
 		}
 	}
 	if len(elements) == 0 {
 		elements = append(elements, feishuCardMarkdown("事件告警"))
 	}
-	return feishuBuildCard(feishuStageOneTitle(members), "", "blue", elements)
+	return feishuBuildCard(title, "", "blue", elements)
+}
+
+func feishuBuildMergedStageOneCard(info feishuStageOne) feishuCard {
+	text := info.Text
+	if strings.TrimSpace(text) == "" {
+		text = feishuStageOneText(info.Members)
+	}
+	return feishuBuildStageOneCard(info.Title, text, info.Images)
 }
 
 func feishuStageOneCandidates(profileID int, chatID string, event models.Event, keys []string, window time.Duration) []feishuStageOne {
@@ -420,7 +427,7 @@ func feishuBuildStageTwoCard(title, subtitle, template, body string,
 			continue
 		}
 		if len(clips) > 1 || merged {
-			elements = append(elements, feishuCardMarkdown(feishuClipCardLabel(clip, i+1, len(clips))))
+			elements = append(elements, feishuCardMarkdown(feishuClipCardLabel(i+1, len(clips))))
 		}
 		elements = append(elements, feishuCardVideo(clip.fileKey, clip.coverKey))
 	}
