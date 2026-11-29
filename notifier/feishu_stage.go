@@ -427,7 +427,7 @@ func feishuBuildStageTwoCard(title, subtitle, template, body string,
 			continue
 		}
 		if len(clips) > 1 || merged {
-			elements = append(elements, feishuCardMarkdown(feishuClipCardLabel(i+1, len(clips))))
+			elements = append(elements, feishuCardMarkdown(feishuClipCardLabel(clip, i+1, len(clips))))
 		}
 		elements = append(elements, feishuCardVideo(clip.fileKey, clip.coverKey))
 	}

@@ -121,6 +121,27 @@ func TestFeishuMergeStageOneEditsNewestAndRecallsOld(t *testing.T) {
 	}
 }
 
+func TestFeishuClipCardLabelKeepsFriendlyName(t *testing.T) {
+	feishuNameMu.Lock()
+	previousZones, previousCameras, previousLoaded := feishuZoneNames, feishuCameraNames, feishuNamesLoaded
+	feishuZoneNames = map[string]string{}
+	feishuCameraNames = map[string]string{"cam_a": "前门"}
+	feishuNamesLoaded = time.Now()
+	feishuNameMu.Unlock()
+	defer func() {
+		feishuNameMu.Lock()
+		feishuZoneNames, feishuCameraNames, feishuNamesLoaded = previousZones, previousCameras, previousLoaded
+		feishuNameMu.Unlock()
+	}()
+
+	if got := feishuClipCardLabel(feishuClip{camera: "cam_a"}, 2, 3); got != "▍前门 · 片段 2/3" {
+		t.Errorf("Expected the friendly camera name, Got: %v", got)
+	}
+	if got := feishuClipCardLabel(feishuClip{camera: ""}, 1, 2); got != "▍片段 1/2" {
+		t.Errorf("Expected a camera-less label, Got: %v", got)
+	}
+}
+
 func TestFeishuStageOneTextMergesCameras(t *testing.T) {
 	members := []feishuStageOneMember{
 		{Camera: "cam_a", CameraName: "前门", Labels: "人", Zones: "zone_a", Time: "10:00", StartTime: 100},

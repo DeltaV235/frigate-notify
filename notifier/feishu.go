@@ -1589,9 +1589,16 @@ func feishuBuildAlertCard(title, text, imageKey string) feishuCard {
 }
 
 // feishuClipCardLabel labels a video segment when a review carries more than one
-// clip. Camera names are intentionally omitted from the body.
-func feishuClipCardLabel(index, total int) string {
-	return fmt.Sprintf("▍片段 %d/%d", index, total)
+// clip. The camera's friendly name is kept here so each segment remains attributable.
+func feishuClipCardLabel(clip feishuClip, index, total int) string {
+	camera := feishuCameraName(clip.camera)
+	if camera == "" {
+		camera = clip.camera
+	}
+	if camera == "" {
+		return fmt.Sprintf("▍片段 %d/%d", index, total)
+	}
+	return fmt.Sprintf("▍%s · 片段 %d/%d", camera, index, total)
 }
 
 func feishuCardMarkdown(text string) feishuCardElement {
