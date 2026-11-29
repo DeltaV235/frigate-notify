@@ -496,7 +496,7 @@ alerts:
 ### Feishu
 
 !!! note
-    Notifications are sent by a Feishu custom app. Create one in the [Feishu Open Platform](https://open.feishu.cn/app), enable the **Bot** capability, and grant it permission to upload images & files (`im:resource`), send messages as a bot (`im:message:send_as_bot`), edit and recall its own cards, and read chat members. Threat alerts are escalated with an in-app urgent notification, which needs `im:message.urgent`. The bot must then be added as a member of the destination chat, otherwise sending fails with error `230002`.
+    Notifications are sent by a Feishu custom app. Create one in the [Feishu Open Platform](https://open.feishu.cn/app), enable the **Bot** capability, and grant it permission to upload images & files (`im:resource`), send messages as a bot (`im:message:send_as_bot`), edit and recall its own cards, and read chat members (`im:chat.members:read`; `im:chat` / `im:chat:readonly` are also accepted by Feishu). Threat alerts are escalated with an in-app urgent notification, which needs `im:message.urgent`. The bot must then be added as a member of the destination chat, otherwise sending fails with error `230002`.
 
 !!! note
     Event alerts and review-end media are sent as Feishu interactive cards (Card JSON 2.0). Event snapshots and review previews are embedded as card images. Review videos use the card video component, which requires Feishu client 7.56 or later; older clients drop the video while keeping the text and images. Cards containing video cannot be forwarded. Card JSON 2.0 itself requires Feishu client 7.20 or later.
