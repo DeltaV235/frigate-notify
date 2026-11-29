@@ -183,6 +183,9 @@ alerts:
   # Feishu / Lark Config
   feishu:
   - enabled: false
+    # Initial alerts from cameras sharing a zone are merged within merge_window.
+    # Review-end edits the initial card; threat alerts use orange/red headers and
+    # are escalated with an in-app urgent notification to every chat member.
     # Feishu / Lark API server (Default: https://open.feishu.cn, use https://open.larksuite.com for Lark)
     server:
     # App ID of your Feishu custom app

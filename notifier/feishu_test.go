@@ -438,8 +438,12 @@ func TestFeishuSendCardUsesInteractiveMessage(t *testing.T) {
 	card := feishuBuildNoticeCard("Frigate Alert", "green", []feishuCardField{
 		{Label: "摄像头", Value: "前门"},
 	})
-	if err := feishuSendCard(profile, card); err != nil {
+	messageID, err := feishuSendCardMessage(profile, card)
+	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
+	}
+	if messageID != "om_test" {
+		t.Errorf("Expected: om_test, Got: %v", messageID)
 	}
 	var message feishuMessageRequest
 	select {
@@ -656,7 +660,7 @@ func TestFeishuReviewState(t *testing.T) {
 		t.Error("Expected a claim for another profile to succeed")
 	}
 
-	feishuCompleteReview(event.Extra.ReviewID, 0)
+	feishuCompleteReview(event.Extra.ReviewID, 0, feishuStageOne{})
 	state := feishuGetState(event.Extra.ReviewID)
 	if state == nil {
 		t.Fatal("Expected review state to exist")
@@ -670,7 +674,7 @@ func TestFeishuReviewState(t *testing.T) {
 	}
 
 	// Completing twice must not duplicate the entry
-	feishuCompleteReview(event.Extra.ReviewID, 0)
+	feishuCompleteReview(event.Extra.ReviewID, 0, feishuStageOne{})
 	if alerted = state.Alerted(); len(alerted) != 1 {
 		t.Errorf("Expected: 1 alerted profile, Got: %v", alerted)
 	}
@@ -759,7 +763,7 @@ func TestFeishuCacheTeardownWhileInUse(t *testing.T) {
 			defer waitgroup.Done()
 			for j := 0; j < 50; j++ {
 				feishuClaimReview(event, models.Feishu{ChatID: "oc_test"}, id)
-				feishuCompleteReview(event.Extra.ReviewID, id)
+				feishuCompleteReview(event.Extra.ReviewID, id, feishuStageOne{})
 				feishuDeleteState(event.Extra.ReviewID)
 			}
 		}(i)

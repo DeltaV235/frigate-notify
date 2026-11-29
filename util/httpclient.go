@@ -225,6 +225,21 @@ func httpGet(url string, insecure bool, params string, maxBytes int64, headers .
 // HTTPPost performs an HTTP POST to the target URL
 // and includes auth parameters, ignoring certificates, etc
 func HTTPPost(url string, insecure bool, payload []byte, params string, headers ...map[string]string) ([]byte, error) {
+	return HTTPSend(http.MethodPost, url, insecure, payload, params, headers...)
+}
+
+// HTTPPatch performs an HTTP PATCH to the target URL
+func HTTPPatch(url string, insecure bool, payload []byte, params string, headers ...map[string]string) ([]byte, error) {
+	return HTTPSend(http.MethodPatch, url, insecure, payload, params, headers...)
+}
+
+// HTTPDelete performs an HTTP DELETE to the target URL
+func HTTPDelete(url string, insecure bool, payload []byte, params string, headers ...map[string]string) ([]byte, error) {
+	return HTTPSend(http.MethodDelete, url, insecure, payload, params, headers...)
+}
+
+// HTTPSend performs an HTTP request with retries and optional authentication.
+func HTTPSend(method string, url string, insecure bool, payload []byte, params string, headers ...map[string]string) ([]byte, error) {
 	// Append HTTP params if any
 	if len(params) > 0 {
 		url = url + params
@@ -250,7 +265,7 @@ func HTTPPost(url string, insecure bool, payload []byte, params string, headers 
 	retry := 1
 	for retry <= 6 {
 		// Setup new HTTP Request
-		req, err := http.NewRequest(http.MethodPost, url, bytes.NewBuffer(payload))
+		req, err := http.NewRequest(method, url, bytes.NewBuffer(payload))
 		if err != nil {
 			return nil, err
 		}
@@ -280,14 +295,14 @@ func HTTPPost(url string, insecure bool, payload []byte, params string, headers 
 			}
 		}
 
-		// Send HTTP POST
+		// Send HTTP request
 		if json.Valid(payload) {
 			log.Trace().
 				Str("url", url).
 				Interface("headers", logheaders).
 				RawJSON("body", redactBody(payload)).
 				Bool("insecure", insecure).
-				Msg("HTTP POST")
+				Msg("HTTP " + method)
 		} else if strings.HasPrefix(contentType(headers), "multipart/") {
 			// Uploads can be tens of MB - log the size rather than the contents
 			log.Trace().
@@ -295,14 +310,14 @@ func HTTPPost(url string, insecure bool, payload []byte, params string, headers 
 				Interface("headers", logheaders).
 				Int("content_length", len(payload)).
 				Bool("insecure", insecure).
-				Msg("HTTP POST")
+				Msg("HTTP " + method)
 		} else {
 			log.Trace().
 				Str("url", url).
 				Interface("headers", logheaders).
 				Interface("body", payload).
 				Bool("insecure", insecure).
-				Msg("HTTP POST")
+				Msg("HTTP " + method)
 		}
 
 		response, err = client.Do(req)

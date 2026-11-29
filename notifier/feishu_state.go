@@ -20,21 +20,55 @@ type feishuTarget struct {
 	chatID    string
 }
 
+// feishuStageOneMember describes one camera in the initial alert card.
+type feishuStageOneMember struct {
+	ReviewID   string
+	Camera     string
+	CameraName string
+	Labels     string
+	Zones      string
+	Time       string
+	ImageKey   string
+	StartTime  float64
+}
+
+// feishuStageOne remembers the initial card and its combined content, so a later
+// review-end notification can edit that card instead of sending another one.
+type feishuStageOne struct {
+	MessageID string
+	ChatID    string
+	Title     string
+	Text      string
+	Images    []string
+	Members   []feishuStageOneMember
+	UpdatedAt time.Time
+}
+
+func cloneStageOne(info feishuStageOne) feishuStageOne {
+	info.Images = slices.Clone(info.Images)
+	info.Members = slices.Clone(info.Members)
+	return info
+}
+
 // feishuReviewState tracks notification progress for a single review item
 // across every configured Feishu profile
 type feishuReviewState struct {
-	mu      sync.Mutex
-	pending []feishuTarget
-	alerted []feishuTarget
-	skipped []feishuTarget
+	mu       sync.Mutex
+	pending  []feishuTarget
+	alerted  []feishuTarget
+	skipped  []feishuTarget
+	stageOne map[int]feishuStageOne
 }
 
 // feishuDescription holds a GenAI generated review description
 // Frigate publishes these on the `reviews` MQTT topic once a review has ended
 type feishuDescription struct {
-	Title   string
-	Summary string
-	Scene   string
+	Title         string
+	Summary       string
+	Scene         string
+	Confidence    float64
+	ThreatLevel   int
+	OtherConcerns []string
 }
 
 // Empty reports whether no description details were collected
@@ -45,9 +79,12 @@ func (d feishuDescription) Empty() bool {
 // feishuDescriptionFromReview extracts a GenAI description from a review item
 func feishuDescriptionFromReview(review models.Review) feishuDescription {
 	return feishuDescription{
-		Title:   review.Data.Metadata.Title,
-		Summary: review.Data.Metadata.ShortSummary,
-		Scene:   review.Data.Metadata.Scene,
+		Title:         review.Data.Metadata.Title,
+		Summary:       review.Data.Metadata.ShortSummary,
+		Scene:         review.Data.Metadata.Scene,
+		Confidence:    review.Data.Metadata.Confidence,
+		ThreatLevel:   review.Data.Metadata.PotentialThreatLevel,
+		OtherConcerns: slices.Clone(review.Data.Metadata.OtherConcerns),
 	}
 }
 
@@ -61,6 +98,11 @@ const (
 var (
 	feishuReviewCache otter.Cache[string, *feishuReviewState]
 	feishuDescCache   otter.Cache[string, feishuDescription]
+
+	// Arrival order of GenAI descriptions. A merged review may receive several
+	// descriptions, and the notification uses the one which arrived first.
+	feishuDescOrderMu sync.Mutex
+	feishuDescOrder   map[string]time.Time
 
 	// Guards both the cache lifetime & their construction. Every cache operation holds
 	// a read lock for its duration and teardown takes the write lock, because otter
@@ -150,6 +192,9 @@ func InitFeishuCache() {
 
 	feishuReviewCache = reviewCache
 	feishuDescCache = descCache
+	feishuDescOrderMu.Lock()
+	feishuDescOrder = make(map[string]time.Time)
+	feishuDescOrderMu.Unlock()
 	feishuCacheReady = true
 	feishuCacheClosed = false
 	log.Debug().Msg("Feishu review caches ready")
@@ -188,6 +233,9 @@ func CloseFeishuCache() {
 	feishuCacheClosed = true
 	feishuReviewCache.Close()
 	feishuDescCache.Close()
+	feishuDescOrderMu.Lock()
+	feishuDescOrder = nil
+	feishuDescOrderMu.Unlock()
 }
 
 // feishuGetOrCreateState fetches the notification state for a review, creating it if needed.
@@ -286,6 +334,28 @@ func (s *feishuReviewState) Alerted() []feishuTarget {
 	return slices.Clone(s.alerted)
 }
 
+// SetStageOne records the initial card for a profile. It is copied because the
+// merged card can be shared by several review states.
+func (s *feishuReviewState) SetStageOne(profileID int, info feishuStageOne) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stageOne == nil {
+		s.stageOne = make(map[int]feishuStageOne)
+	}
+	s.stageOne[profileID] = cloneStageOne(info)
+}
+
+// StageOne returns the initial card recorded for a profile.
+func (s *feishuReviewState) StageOne(profileID int) (feishuStageOne, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	info, ok := s.stageOne[profileID]
+	if !ok {
+		return feishuStageOne{}, false
+	}
+	return cloneStageOne(info), true
+}
+
 func hasTarget(targets []feishuTarget, profileID int) bool {
 	return slices.ContainsFunc(targets, func(t feishuTarget) bool { return t.profileID == profileID })
 }
@@ -312,7 +382,8 @@ func (s *feishuReviewState) Pending() int {
 // reuse the `new`/`update`/`end` message types, so this is called for every
 // incoming review message and returns early when no description is present.
 func CacheReviewDescription(review models.Review) {
-	if review.ID == "" || review.Data.Metadata.Empty() {
+	description := feishuDescriptionFromReview(review)
+	if review.ID == "" || !feishuDescriptionUseful(description) {
 		return
 	}
 	feishuCacheMu.RLock()
@@ -324,7 +395,13 @@ func CacheReviewDescription(review models.Review) {
 		Str("review_id", review.ID).
 		Str("title", review.Data.Metadata.Title).
 		Msg("Caching GenAI review description")
-	feishuDescCache.Set(review.ID, feishuDescriptionFromReview(review))
+	feishuDescCache.Set(review.ID, description)
+	feishuDescOrderMu.Lock()
+	if feishuDescOrder == nil {
+		feishuDescOrder = make(map[string]time.Time)
+	}
+	feishuDescOrder[review.ID] = time.Now()
+	feishuDescOrderMu.Unlock()
 }
 
 // getCachedReviewDescription returns a previously cached GenAI description
@@ -337,6 +414,23 @@ func getCachedReviewDescription(reviewID string) (feishuDescription, bool) {
 	return feishuDescCache.Get(reviewID)
 }
 
+func feishuDescriptionUseful(description feishuDescription) bool {
+	return !description.Empty() || description.Confidence > 0 ||
+		description.ThreatLevel > 0 || len(description.OtherConcerns) > 0
+}
+
+// getCachedReviewDescriptionAt returns a description and when it arrived.
+func getCachedReviewDescriptionAt(reviewID string) (feishuDescription, time.Time, bool) {
+	description, ok := getCachedReviewDescription(reviewID)
+	if !ok {
+		return feishuDescription{}, time.Time{}, false
+	}
+	feishuDescOrderMu.Lock()
+	arrivedAt := feishuDescOrder[reviewID]
+	feishuDescOrderMu.Unlock()
+	return description, arrivedAt, true
+}
+
 // deleteCachedReviewDescription removes a cached GenAI description
 func deleteCachedReviewDescription(reviewID string) {
 	feishuCacheMu.RLock()
@@ -345,6 +439,9 @@ func deleteCachedReviewDescription(reviewID string) {
 		return
 	}
 	feishuDescCache.Delete(reviewID)
+	feishuDescOrderMu.Lock()
+	delete(feishuDescOrder, reviewID)
+	feishuDescOrderMu.Unlock()
 }
 
 // feishuClaimReview reserves a Feishu profile for a review notification.
@@ -372,8 +469,9 @@ func feishuClaimReview(event models.Event, profile models.Feishu, profileID int)
 }
 
 // feishuCompleteReview marks the initial review notification as sent
-func feishuCompleteReview(reviewID string, profileID int) {
+func feishuCompleteReview(reviewID string, profileID int, stageOne feishuStageOne) {
 	if state := feishuGetState(reviewID); state != nil {
+		state.SetStageOne(profileID, stageOne)
 		state.Complete(profileID)
 	}
 }

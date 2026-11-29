@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -104,7 +106,8 @@ func SendFeishuMessage(event models.Event, snapshot io.Reader, provider notifMet
 	}
 	status := feishuStatus(provider.index)
 
-	if err := feishuSendAlert(profile, event, snapshot); err != nil {
+	stageOne, err := feishuSendAlert(profile, event, snapshot)
+	if err != nil {
 		log.Warn().
 			Str("event_id", event.ID).
 			Str("provider", "Feishu").
@@ -122,13 +125,16 @@ func SendFeishuMessage(event models.Event, snapshot io.Reader, provider notifMet
 		return
 	}
 
+	if event.Extra.ReviewID != "" {
+		stageOne = feishuMergeStageOne(profile, provider.index, event, stageOne)
+	}
 	log.Info().
 		Str("event_id", event.ID).
 		Str("provider", "Feishu").
 		Int("provider_id", provider.index).
 		Msg("Alert sent")
 	status.NotifSuccess()
-	feishuCompleteReview(event.Extra.ReviewID, provider.index)
+	feishuCompleteReview(event.Extra.ReviewID, provider.index, stageOne)
 }
 
 const (
@@ -156,8 +162,10 @@ var errFeishuNoContent = errors.New("no Feishu content available - check send_te
 // message with the same content may still fit.
 var errFeishuCardTooLarge = errors.New("Feishu card exceeds the message size limit")
 
-// feishuSendAlert builds and sends the initial notification for an event
-func feishuSendAlert(profile models.Feishu, event models.Event, snapshot io.Reader) error {
+// feishuSendAlert builds and sends the initial notification for an event.
+// The returned stage-one record is used to merge cards and to edit the card when
+// the review ends.
+func feishuSendAlert(profile models.Feishu, event models.Event, snapshot io.Reader) (feishuStageOne, error) {
 	event = feishuEnrichEvent(event, profile)
 
 	var paragraphs [][]feishuPostNode
@@ -207,7 +215,7 @@ func feishuSendAlert(profile models.Feishu, event models.Event, snapshot io.Read
 	}
 
 	if len(paragraphs) == 0 {
-		return errFeishuNoContent
+		return feishuStageOne{}, errFeishuNoContent
 	}
 
 	var title string
@@ -217,22 +225,25 @@ func feishuSendAlert(profile models.Feishu, event models.Event, snapshot io.Read
 		title = renderMessage(feishuAlertTitle, event, "title", "Feishu")
 	}
 
+	stageOne := feishuStageOneFromAlert(title, feishuPostText(paragraphs), imageKey, event, profile.ChatID)
 	card := feishuBuildAlertCard(title, paragraphs, imageKey)
 
 	feishuMessageMu.Lock()
 	defer feishuMessageMu.Unlock()
-	if err := feishuSendCard(profile, card); err != nil {
+	messageID, err := feishuSendCardMessage(profile, card)
+	if err != nil {
 		if !feishuCardRejected(err) {
-			return err
+			return stageOne, err
 		}
 		log.Warn().
 			Str("event_id", event.ID).
 			Str("provider", "Feishu").
 			Err(err).
 			Msg("Unable to send Feishu alert card, falling back to a rich text message")
-		return feishuSendPost(profile, title, paragraphs)
+		return stageOne, feishuSendPost(profile, title, paragraphs)
 	}
-	return nil
+	stageOne.MessageID = messageID
+	return stageOne, nil
 }
 
 // SendFeishuReviewEnd sends the media captured over the full duration of a review.
@@ -393,9 +404,15 @@ func feishuSendReviews(reviews []models.Review) {
 		return
 	}
 
+	reviewIDs := make([]string, 0, len(reviews))
+	for _, review := range reviews {
+		if review.ID != "" {
+			reviewIDs = append(reviewIDs, review.ID)
+		}
+	}
 	var description feishuDescription
 	if timeout := descriptionTimeout(profiles, order); timeout > 0 {
-		description = feishuWaitForDescription(anchor.ID, timeout)
+		description = feishuWaitForDescriptions(reviewIDs, timeout)
 	}
 
 	log.Debug().
@@ -504,26 +521,68 @@ func feishuSendReviews(reviews []models.Review) {
 			paragraphs = append(paragraphs, []feishuPostNode{{Tag: "img", ImageKey: key}})
 		}
 
-		if len(paragraphs) == 0 && len(clipKeys) == 0 {
-			log.Debug().
-				Str("review_id", anchor.ID).
-				Int("provider_id", id).
-				Msg("No Feishu review content available, nothing to send")
-			continue
-		}
-
 		if coverKey != "" && len(clipKeys) > 0 {
 			// The first segment's cover is chosen for the whole notification, so
 			// record it on the clip before the card builder reads every segment.
 			clipKeys[0].coverKey = coverKey
 		}
 
-		title, subtitle := feishuReviewCardHeader(profile, event, description)
-		card := feishuBuildReviewCard(title, subtitle, paragraphs, gifKeys, clipKeys)
+		stageOne, staleIDs := feishuCombineStageOnes(feishuStageOneInfos(members, id))
+		if strings.TrimSpace(stageOne.Text) == "" && !feishuDescriptionUseful(description) {
+			stageOne.Text = feishuPostText(paragraphs)
+		}
+		title := stageOne.Title
+		if title == "" {
+			title = feishuStageOneTitle(stageOne.Members)
+		}
+		if title == "" {
+			title = strings.TrimSpace(event.Extra.CameraName)
+			if labels := strings.TrimSpace(event.Extra.FriendlyLabelList); labels != "" {
+				title += " · 检测到 " + labels
+			}
+			if title == "" {
+				title = "Frigate Alert"
+			}
+		}
+		template, prefix := feishuStageTwoStyle(description)
+		needsReview := template != "blue"
+		subtitle := strings.TrimSpace(description.Title)
+		body := feishuStageTwoBody(stageOne, description, members)
+		if strings.TrimSpace(body) == "" && len(stageOne.Images) == 0 && len(gifKeys) == 0 && len(clipKeys) == 0 {
+			log.Debug().
+				Str("review_id", anchor.ID).
+				Int("provider_id", id).
+				Msg("No Feishu review content available, nothing to send")
+			continue
+		}
+		card := feishuBuildStageTwoCard(prefix+title, subtitle, template, body,
+			stageOne.Images, gifKeys, clipKeys)
 
 		status := feishuStatus(id)
 		feishuMessageMu.Lock()
-		err := feishuSendCard(profile, card)
+		messageID := stageOne.MessageID
+		edited := messageID != ""
+		var err error
+		if messageID != "" {
+			err = feishuPatchCard(profile, messageID, card)
+			if err != nil {
+				log.Warn().
+					Str("review_id", anchor.ID).
+					Str("provider", "Feishu").
+					Int("provider_id", id).
+					Err(err).
+					Msg("Unable to edit the initial Feishu card, sending a new merged card")
+				var newID string
+				newID, err = feishuSendCardMessage(profile, card)
+				if err == nil {
+					staleIDs = append(staleIDs, messageID)
+					messageID = newID
+					edited = false
+				}
+			}
+		} else {
+			messageID, err = feishuSendCardMessage(profile, card)
+		}
 		if err != nil && feishuCardRejected(err) {
 			log.Warn().
 				Str("review_id", anchor.ID).
@@ -533,6 +592,8 @@ func feishuSendReviews(reviews []models.Review) {
 				Msg("Unable to send Feishu review card, falling back to a rich text message")
 			err = feishuSendReviewPost(profile, feishuReviewPostTitle(profile, event, description),
 				paragraphs, clipKeys, coverKey, description)
+			messageID = ""
+			edited = false
 		}
 		feishuMessageMu.Unlock()
 		if err != nil {
@@ -546,11 +607,52 @@ func feishuSendReviews(reviews []models.Review) {
 			continue
 		}
 
+		seenStale := make(map[string]bool)
+		for _, oldID := range staleIDs {
+			if oldID == "" || oldID == messageID || seenStale[oldID] {
+				continue
+			}
+			seenStale[oldID] = true
+			if err := feishuRecallMessage(profile, oldID); err != nil {
+				log.Warn().
+					Str("review_id", anchor.ID).
+					Str("provider", "Feishu").
+					Int("provider_id", id).
+					Str("message_id", oldID).
+					Err(err).
+					Msg("Unable to recall a superseded Feishu card")
+			}
+		}
+
+		if needsReview && messageID != "" {
+			users, memberErr := feishuChatMembers(profile, profile.ChatID)
+			if memberErr != nil {
+				log.Warn().
+					Str("review_id", anchor.ID).
+					Int("provider_id", id).
+					Err(memberErr).
+					Msg("Unable to list chat members for Feishu urgent notification")
+			} else if len(users) == 0 {
+				log.Warn().
+					Str("review_id", anchor.ID).
+					Int("provider_id", id).
+					Msg("No chat members available for Feishu urgent notification")
+			} else if err := feishuUrgentMessage(profile, messageID, users); err != nil {
+				log.Warn().
+					Str("review_id", anchor.ID).
+					Int("provider_id", id).
+					Err(err).
+					Msg("Unable to send Feishu urgent notification")
+			}
+		}
+
 		log.Info().
 			Str("review_id", anchor.ID).
 			Str("provider", "Feishu").
 			Int("provider_id", id).
 			Int("clips", len(clipKeys)).
+			Bool("edited", edited).
+			Bool("urgent", needsReview).
 			Msg("Review media sent")
 		status.NotifSuccess()
 	}
@@ -796,33 +898,57 @@ func descriptionTimeout(profiles []models.Feishu, alerted []feishuTarget) int {
 	return timeout
 }
 
-// feishuWaitForDescription waits for the GenAI review description to arrive over MQTT,
-// falling back to a single API lookup if it never shows up.
+// feishuWaitForDescription waits for one review's GenAI description.
 func feishuWaitForDescription(reviewID string, timeout int) feishuDescription {
-	if description, ok := getCachedReviewDescription(reviewID); ok {
+	return feishuWaitForDescriptions([]string{reviewID}, timeout)
+}
+
+// feishuWaitForDescriptions waits for the first GenAI description among all
+// reviews in a merged notification. The description which arrived first wins,
+// even when it belongs to a camera other than the merge anchor.
+func feishuWaitForDescriptions(reviewIDs []string, timeout int) feishuDescription {
+	firstCached := func() (feishuDescription, bool) {
+		var best feishuDescription
+		var bestAt time.Time
+		found := false
+		for _, reviewID := range reviewIDs {
+			description, arrivedAt, ok := getCachedReviewDescriptionAt(reviewID)
+			if !ok || !feishuDescriptionUseful(description) {
+				continue
+			}
+			if !found || arrivedAt.Before(bestAt) {
+				best, bestAt, found = description, arrivedAt, true
+			}
+		}
+		return best, found
+	}
+
+	if description, ok := firstCached(); ok {
 		return description
 	}
 
 	deadline := time.Now().Add(time.Duration(timeout) * time.Second)
 	for time.Now().Before(deadline) {
-		time.Sleep(time.Second)
-		if description, ok := getCachedReviewDescription(reviewID); ok {
+		time.Sleep(500 * time.Millisecond)
+		if description, ok := firstCached(); ok {
 			return description
 		}
 	}
 
-	// Nothing arrived over MQTT - fall back to asking Frigate directly
-	if review, ok := getReviewDetail(reviewID); ok {
-		if description := feishuDescriptionFromReview(review); !description.Empty() {
-			log.Debug().
-				Str("review_id", reviewID).
-				Msg("Collected GenAI review description via API")
-			return description
+	// Nothing arrived over MQTT - fall back to asking Frigate directly.
+	for _, reviewID := range reviewIDs {
+		if review, ok := getReviewDetail(reviewID); ok {
+			if description := feishuDescriptionFromReview(review); feishuDescriptionUseful(description) {
+				log.Debug().
+					Str("review_id", reviewID).
+					Msg("Collected GenAI review description via API")
+				return description
+			}
 		}
 	}
 
 	log.Debug().
-		Str("review_id", reviewID).
+		Strs("review_ids", reviewIDs).
 		Msg("No GenAI review description available, using default template")
 	return feishuDescription{}
 }
@@ -972,9 +1098,9 @@ func feishuCameraName(camera string) string {
 // Feishu API client
 // ---------------------------------------------------------------------------
 
-// feishuPost performs an authenticated POST to the Feishu API, refreshing the
-// access token and retrying once if it has been rejected.
-func feishuPost(profile models.Feishu, apiPath, params string, payload []byte, contentType string) ([]byte, error) {
+// feishuRequest performs an authenticated request to the Feishu API, refreshing
+// the access token and retrying once if it has been rejected.
+func feishuRequest(profile models.Feishu, method, apiPath, params string, payload []byte, contentType string) ([]byte, error) {
 	url := strings.TrimSuffix(profile.Server, "/") + apiPath
 
 	call := func(token string) ([]byte, error) {
@@ -982,7 +1108,50 @@ func feishuPost(profile models.Feishu, apiPath, params string, payload []byte, c
 			{"Authorization": "Bearer " + token},
 			{"Content-Type": contentType},
 		}
-		body, err := util.HTTPPost(url, profile.Insecure, payload, params, headers...)
+		body, err := util.HTTPSend(method, url, profile.Insecure, payload, params, headers...)
+		return feishuCheckResponse(body, err)
+	}
+
+	token, err := feishuToken(profile)
+	if err != nil {
+		return nil, err
+	}
+
+	body, err := call(token)
+	if err == nil || !feishuIsAuthError(err) {
+		return body, err
+	}
+
+	log.Debug().
+		Str("provider", "Feishu").
+		Str("url", url).
+		Msg("Feishu access token rejected, refreshing & retrying")
+	feishuInvalidateToken(profile)
+	if token, err = feishuToken(profile); err != nil {
+		return nil, err
+	}
+	return call(token)
+}
+
+func feishuPost(profile models.Feishu, apiPath, params string, payload []byte, contentType string) ([]byte, error) {
+	return feishuRequest(profile, http.MethodPost, apiPath, params, payload, contentType)
+}
+
+func feishuPatch(profile models.Feishu, apiPath, params string, payload []byte, contentType string) ([]byte, error) {
+	return feishuRequest(profile, http.MethodPatch, apiPath, params, payload, contentType)
+}
+
+func feishuDelete(profile models.Feishu, apiPath, params string, payload []byte, contentType string) ([]byte, error) {
+	return feishuRequest(profile, http.MethodDelete, apiPath, params, payload, contentType)
+}
+
+// feishuGet performs an authenticated GET to the Feishu API.
+func feishuGet(profile models.Feishu, apiPath, params string) ([]byte, error) {
+	url := strings.TrimSuffix(profile.Server, "/") + apiPath
+
+	call := func(token string) ([]byte, error) {
+		headers := []map[string]string{{"Authorization": "Bearer " + token}}
+		body, err := util.HTTPGet(url, profile.Insecure, params, headers...)
 		return feishuCheckResponse(body, err)
 	}
 
@@ -1569,9 +1738,16 @@ func feishuCardRejected(err error) bool {
 
 // feishuSendCard sends an interactive card to the configured chat.
 func feishuSendCard(profile models.Feishu, card feishuCard) error {
+	_, err := feishuSendCardMessage(profile, card)
+	return err
+}
+
+// feishuSendCardMessage sends a card and returns its message ID, which is needed
+// to edit, recall or escalate the message later.
+func feishuSendCardMessage(profile models.Feishu, card feishuCard) (string, error) {
 	payload, err := feishuBuildCardPayload(profile.ChatID, card)
 	if err != nil {
-		return err
+		return "", err
 	}
 	log.Debug().
 		Int("payload_bytes", len(payload)).
@@ -1579,15 +1755,29 @@ func feishuSendCard(profile models.Feishu, card feishuCard) error {
 		Str("header_template", card.Header.Template).
 		Int("elements", len(card.Body.Elements)).
 		Msg("Sending Feishu card")
-	_, err = feishuPost(profile, feishuMessagePath, feishuMessageParams, payload, feishuJSONContentType)
-	return err
+	body, err := feishuPost(profile, feishuMessagePath, feishuMessageParams, payload, feishuJSONContentType)
+	if err != nil {
+		return "", err
+	}
+	var response struct {
+		Data struct {
+			MessageID string `json:"message_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil || response.Data.MessageID == "" {
+		log.Warn().
+			Err(err).
+			Msg("Feishu accepted the card but did not return a message ID")
+		return "", nil
+	}
+	return response.Data.MessageID, nil
 }
 
 // feishuBuildCardPayload assembles the request body for an interactive card.
 // Feishu expects `content` to be the card JSON encoded as a string, so the card
 // is marshalled on its own and the outer marshal handles all escaping.
 func feishuBuildCardPayload(chatID string, card feishuCard) ([]byte, error) {
-	content, err := json.Marshal(card)
+	content, err := feishuBuildCardContent(card)
 	if err != nil {
 		return nil, err
 	}
@@ -1603,6 +1793,119 @@ func feishuBuildCardPayload(chatID string, card feishuCard) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %d bytes, above the %d byte limit", errFeishuCardTooLarge, len(payload), feishuMaxCardBytes)
 	}
 	return payload, nil
+}
+
+func feishuBuildCardContent(card feishuCard) ([]byte, error) {
+	content, err := json.Marshal(card)
+	if err != nil {
+		return nil, err
+	}
+	if len(content) > feishuMaxCardBytes {
+		return nil, fmt.Errorf("%w: %d bytes, above the %d byte limit", errFeishuCardTooLarge, len(content), feishuMaxCardBytes)
+	}
+	return content, nil
+}
+
+// feishuPatchCard replaces the content of a card which this app already sent.
+func feishuPatchCard(profile models.Feishu, messageID string, card feishuCard) error {
+	content, err := feishuBuildCardContent(card)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(map[string]string{"content": string(content)})
+	if err != nil {
+		return err
+	}
+	path := feishuMessagePath + "/" + url.PathEscape(messageID)
+	_, err = feishuPatch(profile, path, "", payload, feishuJSONContentType)
+	return err
+}
+
+// feishuRecallMessage withdraws a message this app sent.
+func feishuRecallMessage(profile models.Feishu, messageID string) error {
+	if messageID == "" {
+		return nil
+	}
+	path := feishuMessagePath + "/" + url.PathEscape(messageID)
+	_, err := feishuDelete(profile, path, "", nil, feishuJSONContentType)
+	return err
+}
+
+// feishuUrgentMessage escalates an existing message to the given users. Only the
+// app-internal buzz is used; the group chat configuration must allow buzzing.
+func feishuUrgentMessage(profile models.Feishu, messageID string, userIDs []string) error {
+	if messageID == "" || len(userIDs) == 0 {
+		return nil
+	}
+	if len(userIDs) > 200 {
+		log.Warn().
+			Int("users", len(userIDs)).
+			Msg("Feishu urgent API accepts at most 200 recipients, truncating")
+		userIDs = userIDs[:200]
+	}
+	payload, err := json.Marshal(map[string][]string{"user_id_list": userIDs})
+	if err != nil {
+		return err
+	}
+	path := feishuMessagePath + "/" + url.PathEscape(messageID) + "/urgent_app"
+	body, err := feishuPatch(profile, path, "?user_id_type=open_id", payload, feishuJSONContentType)
+	if err != nil {
+		return err
+	}
+	var response struct {
+		Data struct {
+			InvalidUserIDs []string `json:"invalid_user_id_list"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &response); err == nil && len(response.Data.InvalidUserIDs) > 0 {
+		log.Warn().
+			Int("invalid_users", len(response.Data.InvalidUserIDs)).
+			Msg("Feishu ignored urgent recipients which are not in the chat")
+	}
+	return nil
+}
+
+// feishuChatMembers returns the human members of a chat. The bot itself is not
+// included by Feishu. Pagination is bounded so a malformed response cannot loop.
+func feishuChatMembers(profile models.Feishu, chatID string) ([]string, error) {
+	if chatID == "" {
+		return nil, nil
+	}
+	var ids []string
+	pageToken := ""
+	for page := 0; page < 20; page++ {
+		params := "?member_id_type=open_id&page_size=100"
+		if pageToken != "" {
+			params += "&page_token=" + url.QueryEscape(pageToken)
+		}
+		path := "/open-apis/im/v1/chats/" + url.PathEscape(chatID) + "/members"
+		body, err := feishuGet(profile, path, params)
+		if err != nil {
+			return nil, err
+		}
+		var response struct {
+			Data struct {
+				Items []struct {
+					MemberID string `json:"member_id"`
+				} `json:"items"`
+				HasMore   bool   `json:"has_more"`
+				PageToken string `json:"page_token"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &response); err != nil {
+			return nil, fmt.Errorf("unable to parse Feishu chat members: %w", err)
+		}
+		for _, item := range response.Data.Items {
+			if item.MemberID != "" && !slices.Contains(ids, item.MemberID) {
+				ids = append(ids, item.MemberID)
+			}
+		}
+		if !response.Data.HasMore || response.Data.PageToken == "" {
+			break
+		}
+		pageToken = response.Data.PageToken
+	}
+	return ids, nil
 }
 
 func truncateRunes(input string, limit int) string {
