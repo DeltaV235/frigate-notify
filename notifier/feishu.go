@@ -554,7 +554,7 @@ func feishuSendReviews(reviews []models.Review) {
 		}
 		template, prefix := feishuStageTwoStyle(description)
 		needsReview := template != "blue"
-		subtitle := strings.TrimSpace(description.Title)
+		cardTitle, subtitle := feishuStageTwoHeader(title, description.Title, prefix)
 		body := feishuStageTwoBody(stageOne, description, members)
 		if strings.TrimSpace(body) == "" && len(stageOne.Images) == 0 && len(gifKeys) == 0 && len(clipKeys) == 0 {
 			log.Debug().
@@ -563,7 +563,7 @@ func feishuSendReviews(reviews []models.Review) {
 				Msg("No Feishu review content available, nothing to send")
 			continue
 		}
-		card := feishuBuildStageTwoCard(prefix+title, subtitle, template, body,
+		card := feishuBuildStageTwoCard(cardTitle, subtitle, template, body,
 			stageOne.Images, gifKeys, clipKeys)
 
 		status := feishuStatus(id)

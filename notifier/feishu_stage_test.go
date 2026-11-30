@@ -198,6 +198,59 @@ func TestFeishuStageTwoStyleAndBody(t *testing.T) {
 	}
 }
 
+func TestFeishuStageTwoHeader(t *testing.T) {
+	const stageTitle = "前门 / 后门 · 检测到 人"
+	cases := []struct {
+		name          string
+		reviewTitle   string
+		threatLevel   int
+		otherConcerns []string
+		wantTitle     string
+		wantSubtitle  string
+	}{
+		{
+			name: "review title becomes the main title", reviewTitle: "两名人员在院内活动",
+			wantTitle: "两名人员在院内活动", wantSubtitle: stageTitle,
+		},
+		{
+			name: "level 1 keeps its prefix", reviewTitle: "两名人员在院内活动", threatLevel: 1,
+			wantTitle: "⚠️ 需人工审核 · 两名人员在院内活动", wantSubtitle: stageTitle,
+		},
+		{
+			name: "level 2 keeps its prefix", reviewTitle: "两名人员在院内活动", threatLevel: 2,
+			wantTitle: "🚨 高威胁 · 两名人员在院内活动", wantSubtitle: stageTitle,
+		},
+		{
+			name: "other concerns keep their prefix", reviewTitle: "两名人员在院内活动",
+			otherConcerns: []string{"侧门未关"},
+			wantTitle:     "⚠️ 需人工审核 · 两名人员在院内活动", wantSubtitle: stageTitle,
+		},
+		{
+			name: "missing review title keeps the initial title", threatLevel: 2,
+			wantTitle: "🚨 高威胁 · " + stageTitle,
+		},
+		{
+			name: "blank review title keeps the initial title", reviewTitle: "  \n ",
+			wantTitle: stageTitle,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			description := feishuDescription{
+				Title: tc.reviewTitle, ThreatLevel: tc.threatLevel, OtherConcerns: tc.otherConcerns,
+			}
+			_, prefix := feishuStageTwoStyle(description)
+			title, subtitle := feishuStageTwoHeader(stageTitle, description.Title, prefix)
+			if title != tc.wantTitle {
+				t.Errorf("Expected title %q, Got: %q", tc.wantTitle, title)
+			}
+			if subtitle != tc.wantSubtitle {
+				t.Errorf("Expected subtitle %q, Got: %q", tc.wantSubtitle, subtitle)
+			}
+		})
+	}
+}
+
 func TestFeishuBuildStageTwoCard(t *testing.T) {
 	feishuNameMu.Lock()
 	previousZones, previousCameras, previousLoaded := feishuZoneNames, feishuCameraNames, feishuNamesLoaded

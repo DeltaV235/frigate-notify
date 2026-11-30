@@ -373,6 +373,20 @@ func feishuStageTwoStyle(description feishuDescription) (template, prefix string
 	return "blue", ""
 }
 
+// feishuStageTwoHeader moves the GenAI review title to the card's main title, so
+// the card leads with what actually happened. The detection title from the
+// initial alert becomes the subtitle, keeping the camera and label context.
+// Threat level 1/2 (and other concerns) keep their escalation prefix in front
+// of the main title. Without a GenAI title the initial title stays in place.
+func feishuStageTwoHeader(stageTitle, reviewTitle, prefix string) (string, string) {
+	stageTitle = strings.TrimSpace(stageTitle)
+	reviewTitle = strings.TrimSpace(reviewTitle)
+	if reviewTitle == "" {
+		return prefix + stageTitle, ""
+	}
+	return prefix + reviewTitle, stageTitle
+}
+
 func feishuStageTwoBody(stage feishuStageOne, description feishuDescription, reviews []models.Review) string {
 	var lines []string
 	if text := strings.TrimSpace(stage.Text); text != "" {
