@@ -12,7 +12,39 @@ import (
 	"github.com/0x2142/frigate-notify/models"
 )
 
-func TestFeishuMergeStageOneEditsNewestAndRecallsOld(t *testing.T) {
+func TestFeishuStageOneOldest(t *testing.T) {
+	base := time.Now()
+	newest := feishuStageOne{MessageID: "om_new", SentAt: base}
+	oldest := feishuStageOne{MessageID: "om_old", SentAt: base.Add(-time.Minute)}
+	middle := feishuStageOne{MessageID: "om_mid", SentAt: base.Add(-30 * time.Second)}
+
+	for _, tc := range []struct {
+		name  string
+		infos []feishuStageOne
+		want  string
+	}{
+		{"single card", []feishuStageOne{newest}, "om_new"},
+		{"keeps the earliest card", []feishuStageOne{newest, oldest, middle}, "om_old"},
+		{"order does not matter", []feishuStageOne{middle, oldest, newest}, "om_old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := feishuStageOneOldest(tc.infos).MessageID; got != tc.want {
+				t.Errorf("Expected %q, Got: %q", tc.want, got)
+			}
+		})
+	}
+
+	// Records written before SentAt existed still fall back to their last update
+	legacy := []feishuStageOne{
+		{MessageID: "om_late", UpdatedAt: base},
+		{MessageID: "om_early", UpdatedAt: base.Add(-time.Minute)},
+	}
+	if got := feishuStageOneOldest(legacy).MessageID; got != "om_early" {
+		t.Errorf("Expected the earliest legacy card, Got: %q", got)
+	}
+}
+
+func TestFeishuMergeStageOneEditsFirstCard(t *testing.T) {
 	InitFeishuCache()
 	defer CloseFeishuCache()
 	feishuMergeReset()
@@ -22,7 +54,7 @@ func TestFeishuMergeStageOneEditsNewestAndRecallsOld(t *testing.T) {
 	feishuNameMu.Lock()
 	previousZones, previousCameras, previousLoaded := feishuZoneNames, feishuCameraNames, feishuNamesLoaded
 	feishuZoneNames = map[string]string{}
-	feishuCameraNames = map[string]string{"cam_a": "后门", "cam_b": "前门"}
+	feishuCameraNames = map[string]string{"cam_a": "后门", "cam_b": "前门", "cam_c": "车库"}
 	feishuNamesLoaded = time.Now()
 	feishuNameMu.Unlock()
 	defer func() {
@@ -40,15 +72,13 @@ func TestFeishuMergeStageOneEditsNewestAndRecallsOld(t *testing.T) {
 		switch r.URL.Path {
 		case feishuTokenPath:
 			w.Write([]byte(`{"code":0,"msg":"ok","tenant_access_token":"t-stage","expire":7200}`))
-		case "/open-apis/im/v1/messages/om_b":
+		case "/open-apis/im/v1/messages/om_a":
 			if r.Method != http.MethodPatch {
 				t.Errorf("Expected PATCH, Got: %s", r.Method)
 			}
 			w.Write([]byte(`{"code":0,"msg":"ok"}`))
-		case "/open-apis/im/v1/messages/om_a":
-			if r.Method != http.MethodDelete {
-				t.Errorf("Expected DELETE, Got: %s", r.Method)
-			}
+		case "/open-apis/im/v1/messages/om_c":
+			t.Errorf("Expected only the first card to be edited, Got: %s %s", r.Method, r.URL.Path)
 			w.Write([]byte(`{"code":0,"msg":"ok"}`))
 		default:
 			t.Errorf("Unexpected request: %s %s", r.Method, r.URL.Path)
@@ -58,23 +88,50 @@ func TestFeishuMergeStageOneEditsNewestAndRecallsOld(t *testing.T) {
 	defer server.Close()
 
 	profile := models.Feishu{Server: server.URL, AppID: "cli_stage", ChatID: "oc_test", MergeWindow: 15}
-	oldInfo := feishuStageOne{
-		MessageID: "om_a",
-		ChatID:    "oc_test",
-		Title:     "后门 · 检测到 人",
-		Text:      "后门：检测到 人｜区域：zone_a｜时间：10:00",
-		Images:    []string{"img_a"},
-		Members: []feishuStageOneMember{{
-			ReviewID: "review-a", Camera: "cam_a", CameraName: "后门",
-			Labels: "人", Zones: "zone_a", Time: "10:00", ImageKey: "img_a", StartTime: 99,
-		}},
-		UpdatedAt: time.Now().Add(-time.Second),
+	now := time.Now()
+	cards := map[string]feishuStageOne{
+		"review-a": {
+			MessageID: "om_a",
+			ChatID:    "oc_test",
+			Title:     "后门 · 检测到 人",
+			Text:      "检测到：人｜区域：zone_a｜时间：10:00",
+			Images:    []string{"img_a"},
+			Members: []feishuStageOneMember{{
+				ReviewID: "review-a", Camera: "cam_a", CameraName: "后门",
+				Labels: "人", Zones: "zone_a", Time: "10:00", ImageKey: "img_a", StartTime: 98,
+			}},
+			SentAt:    now.Add(-20 * time.Second),
+			UpdatedAt: now.Add(-20 * time.Second),
+		},
+		"review-c": {
+			MessageID: "om_c",
+			ChatID:    "oc_test",
+			Title:     "车库 · 检测到 人",
+			Text:      "检测到：人｜区域：zone_a｜时间：10:00",
+			Images:    []string{"img_c"},
+			Members: []feishuStageOneMember{{
+				ReviewID: "review-c", Camera: "cam_c", CameraName: "车库",
+				Labels: "人", Zones: "zone_a", Time: "10:00", ImageKey: "img_c", StartTime: 97,
+			}},
+			SentAt:    now.Add(-10 * time.Second),
+			UpdatedAt: now.Add(-10 * time.Second),
+		},
 	}
-	oldState := feishuGetOrCreateState("review-a")
-	if oldState == nil {
-		t.Fatal("review-a state was not created")
+	feishuMergeMu.Lock()
+	for id, info := range cards {
+		feishuRecords[id] = &feishuReviewRecord{
+			camera: info.Members[0].Camera, zones: []string{"zone_a"},
+			start: info.Members[0].StartTime, lastSeen: time.Now(),
+		}
 	}
-	oldState.SetStageOne(0, oldInfo)
+	feishuMergeMu.Unlock()
+	for id, info := range cards {
+		state := feishuGetOrCreateState(id)
+		if state == nil {
+			t.Fatalf("%s state was not created", id)
+		}
+		state.SetStageOne(0, info)
+	}
 
 	event := models.Event{Camera: "cam_b", StartTime: 100, Zones: []string{"zone_a"}}
 	event.Extra.ReviewID = "review-b"
@@ -82,42 +139,72 @@ func TestFeishuMergeStageOneEditsNewestAndRecallsOld(t *testing.T) {
 	event.Extra.FriendlyLabelList = "车"
 	event.Extra.FriendlyZoneList = "zone_a"
 	event.Extra.FormattedTime = "10:01"
-	newInfo := feishuStageOneFromAlert("前门 · 检测到 车", "前门：检测到 车｜区域：zone_a｜时间：10:01", "img_b", event, "oc_test")
-	newInfo.MessageID = "om_b"
 	if state := feishuGetOrCreateState("review-b"); state == nil {
 		t.Fatal("review-b state was not created")
 	}
+	newInfo := feishuStageOneFromAlert("前门 · 检测到 车", "检测到：车｜区域：zone_a｜时间：10:01", "img_b", event, "oc_test")
 
-	feishuMergeMu.Lock()
-	feishuRecords["review-a"] = &feishuReviewRecord{
-		camera: "cam_a", zones: []string{"zone_a"}, start: 99, lastSeen: time.Now(),
+	combined, merged := feishuMergeStageOne(profile, 0, event, newInfo)
+	if !merged {
+		t.Fatal("Expected the new camera to join the first card")
 	}
-	feishuMergeMu.Unlock()
-
-	combined := feishuMergeStageOne(profile, 0, event, newInfo)
-	if combined.MessageID != "om_b" {
-		t.Errorf("Expected the newest card to survive, Got: %v", combined.MessageID)
+	if combined.MessageID != "om_a" {
+		t.Errorf("Expected the first card to survive, Got: %v", combined.MessageID)
 	}
-	if len(combined.Members) != 2 || len(combined.Images) != 2 {
-		t.Fatalf("Expected two cameras and two snapshots, Got: %+v", combined)
+	if !combined.SentAt.Equal(cards["review-a"].SentAt) {
+		t.Errorf("Expected the first send time to be kept, Got: %v", combined.SentAt)
 	}
-	if !strings.Contains(combined.Title, "后门") || !strings.Contains(combined.Title, "前门") {
+	if len(combined.Members) != 3 || len(combined.Images) != 3 {
+		t.Fatalf("Expected three cameras and three snapshots, Got: %+v", combined)
+	}
+	if !strings.Contains(combined.Title, "后门") || !strings.Contains(combined.Title, "前门") ||
+		!strings.Contains(combined.Title, "车库") {
 		t.Errorf("Unexpected merged title: %v", combined.Title)
 	}
-	if oldState, _ := feishuGetState("review-a").StageOne(0); oldState.MessageID != "om_b" {
-		t.Errorf("Expected the old review to point at the surviving card, Got: %v", oldState.MessageID)
-	}
-	if newState, _ := feishuGetState("review-b").StageOne(0); newState.MessageID != "om_b" {
-		t.Errorf("Expected the new review to keep its card, Got: %v", newState.MessageID)
+	for _, id := range []string{"review-a", "review-b", "review-c"} {
+		state := feishuGetState(id)
+		if state == nil {
+			t.Fatalf("%s state disappeared", id)
+		}
+		info, ok := state.StageOne(0)
+		if !ok || info.MessageID != "om_a" {
+			t.Errorf("Expected %s to point at the first card, Got: %+v", id, info)
+		}
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	if !strings.Contains(strings.Join(calls, "\n"), "PATCH /open-apis/im/v1/messages/om_b") {
-		t.Errorf("Expected the newest card to be edited, Got: %v", calls)
+	joined := strings.Join(calls, "\n")
+	if !strings.Contains(joined, "PATCH /open-apis/im/v1/messages/om_a") {
+		t.Errorf("Expected the first card to be edited, Got: %v", calls)
 	}
-	if !strings.Contains(strings.Join(calls, "\n"), "DELETE /open-apis/im/v1/messages/om_a") {
-		t.Errorf("Expected the older card to be recalled, Got: %v", calls)
+	if strings.Contains(joined, "DELETE") {
+		t.Errorf("Expected no card to be recalled, Got: %v", calls)
+	}
+	if strings.Contains(joined, "POST /open-apis/im/v1/messages") {
+		t.Errorf("Expected no new alert to be posted, Got: %v", calls)
+	}
+}
+
+func TestFeishuMergeStageOneSkipsWithoutPeer(t *testing.T) {
+	InitFeishuCache()
+	defer CloseFeishuCache()
+	feishuMergeReset()
+	defer feishuMergeReset()
+
+	profile := models.Feishu{ChatID: "oc_test", MergeWindow: 15}
+	event := models.Event{Camera: "cam_b", StartTime: 100, Zones: []string{"zone_a"}}
+	event.Extra.ReviewID = "review-b"
+	event.Extra.CameraName = "前门"
+	info := feishuStageOneFromAlert("前门 · 检测到 人", "", "", event, "oc_test")
+
+	// No other camera has alerted, so the caller has to post its own card
+	combined, merged := feishuMergeStageOne(profile, 0, event, info)
+	if merged {
+		t.Error("Expected a lone camera to post its own card")
+	}
+	if combined.MessageID != "" {
+		t.Errorf("Expected no card to be edited, Got: %v", combined.MessageID)
 	}
 }
 
@@ -334,5 +421,116 @@ func TestFeishuChatMembersAndUrgent(t *testing.T) {
 	}
 	if len(urgentBody["user_id_list"]) != 2 {
 		t.Errorf("Unexpected urgent body: %v", urgentBody)
+	}
+}
+
+func TestFeishuSendAlertEditsFirstCardInsteadOfPosting(t *testing.T) {
+	InitFeishuCache()
+	defer CloseFeishuCache()
+	feishuMergeReset()
+	defer feishuMergeReset()
+
+	feishuNameMu.Lock()
+	previousZones, previousCameras, previousLoaded := feishuZoneNames, feishuCameraNames, feishuNamesLoaded
+	feishuZoneNames = map[string]string{}
+	feishuCameraNames = map[string]string{"cam_a": "后门", "cam_b": "前门"}
+	feishuNamesLoaded = time.Now()
+	feishuNameMu.Unlock()
+	defer func() {
+		feishuNameMu.Lock()
+		feishuZoneNames, feishuCameraNames, feishuNamesLoaded = previousZones, previousCameras, previousLoaded
+		feishuNameMu.Unlock()
+	}()
+
+	var mu sync.Mutex
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		switch r.URL.Path {
+		case feishuTokenPath:
+			w.Write([]byte(`{"code":0,"msg":"ok","tenant_access_token":"t-stage","expire":7200}`))
+		case "/open-apis/im/v1/messages/om_a":
+			if r.Method != http.MethodPatch {
+				t.Errorf("Expected PATCH, Got: %s", r.Method)
+			}
+			w.Write([]byte(`{"code":0,"msg":"ok"}`))
+		case feishuMessagePath:
+			t.Errorf("Expected no new alert to be posted, Got: %s %s", r.Method, r.URL.Path)
+			w.Write([]byte(`{"code":0,"msg":"ok","data":{"message_id":"om_b"}}`))
+		default:
+			t.Errorf("Unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	// An inline template keeps the test independent of the templates embedded by main
+	profile := models.Feishu{
+		Server: server.URL, AppID: "cli_stage", ChatID: "oc_test",
+		AlertCommon: models.AlertCommon{
+			Template: "检测到 {{ .Extra.FriendlyLabelList }}，区域：{{ .Extra.FriendlyZoneList }}",
+		},
+		MergeWindow: 15, SendText: true,
+	}
+	first := feishuStageOne{
+		MessageID: "om_a",
+		ChatID:    "oc_test",
+		Title:     "后门 · 检测到 人",
+		Text:      "检测到：人｜区域：zone_a｜时间：10:00",
+		Images:    []string{"img_a"},
+		Members: []feishuStageOneMember{{
+			ReviewID: "review-a", Camera: "cam_a", CameraName: "后门",
+			Labels: "人", Zones: "zone_a", Time: "10:00", ImageKey: "img_a", StartTime: 99,
+		}},
+		SentAt:    time.Now().Add(-5 * time.Second),
+		UpdatedAt: time.Now().Add(-5 * time.Second),
+	}
+	if state := feishuGetOrCreateState("review-a"); state == nil {
+		t.Fatal("review-a state was not created")
+	} else {
+		state.SetStageOne(0, first)
+	}
+	feishuMergeMu.Lock()
+	feishuRecords["review-a"] = &feishuReviewRecord{
+		camera: "cam_a", zones: []string{"zone_a"}, start: 99, lastSeen: time.Now(),
+	}
+	feishuMergeMu.Unlock()
+
+	event := models.Event{Camera: "cam_b", StartTime: 100, Zones: []string{"zone_a"}, Label: "person"}
+	event.Extra.ReviewID = "review-b"
+	event.Extra.LabelList = "person"
+	event.Extra.FormattedTime = "10:01"
+	if state := feishuGetOrCreateState("review-b"); state == nil {
+		t.Fatal("review-b state was not created")
+	}
+
+	stageOne, err := feishuSendAlert(profile, 0, event, nil)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if stageOne.MessageID != "om_a" {
+		t.Errorf("Expected the first card to be reused, Got: %v", stageOne.MessageID)
+	}
+	if len(stageOne.Members) != 2 {
+		t.Errorf("Expected both cameras on the card, Got: %+v", stageOne.Members)
+	}
+	if state := feishuGetState("review-b"); state != nil {
+		if info, ok := state.StageOne(0); !ok || info.MessageID != "om_a" {
+			t.Errorf("Expected the new review to point at the first card, Got: %+v", info)
+		}
+	} else {
+		t.Fatal("review-b state disappeared")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	joined := strings.Join(calls, "\n")
+	if !strings.Contains(joined, "PATCH /open-apis/im/v1/messages/om_a") {
+		t.Errorf("Expected the first card to be edited, Got: %v", calls)
+	}
+	if strings.Contains(joined, "POST /open-apis/im/v1/messages") {
+		t.Errorf("Expected no new alert to be posted, Got: %v", calls)
 	}
 }

@@ -106,7 +106,7 @@ func SendFeishuMessage(event models.Event, snapshot io.Reader, provider notifMet
 	}
 	status := feishuStatus(provider.index)
 
-	stageOne, err := feishuSendAlert(profile, event, snapshot)
+	stageOne, err := feishuSendAlert(profile, provider.index, event, snapshot)
 	if err != nil {
 		log.Warn().
 			Str("event_id", event.ID).
@@ -125,13 +125,12 @@ func SendFeishuMessage(event models.Event, snapshot io.Reader, provider notifMet
 		return
 	}
 
-	if event.Extra.ReviewID != "" {
-		stageOne = feishuMergeStageOne(profile, provider.index, event, stageOne)
-	}
 	log.Info().
 		Str("event_id", event.ID).
 		Str("provider", "Feishu").
 		Int("provider_id", provider.index).
+		Str("message_id", stageOne.MessageID).
+		Int("cameras", len(stageOne.Members)).
 		Msg("Alert sent")
 	status.NotifSuccess()
 	feishuCompleteReview(event.Extra.ReviewID, provider.index, stageOne)
@@ -165,7 +164,7 @@ var errFeishuCardTooLarge = errors.New("Feishu card exceeds the message size lim
 // feishuSendAlert builds and sends the initial notification for an event.
 // The returned stage-one record is used to merge cards and to edit the card when
 // the review ends.
-func feishuSendAlert(profile models.Feishu, event models.Event, snapshot io.Reader) (feishuStageOne, error) {
+func feishuSendAlert(profile models.Feishu, profileID int, event models.Event, snapshot io.Reader) (feishuStageOne, error) {
 	event = feishuEnrichEvent(event, profile)
 
 	var paragraphs [][]feishuPostNode
@@ -231,10 +230,21 @@ func feishuSendAlert(profile models.Feishu, event models.Event, snapshot io.Read
 		stageText = feishuStageOneText([]feishuStageOneMember{member})
 	}
 	stageOne := feishuStageOneFromAlert(title, stageText, imageKey, event, profile.ChatID)
-	card := feishuBuildAlertCard(title, stageText, imageKey)
 
 	feishuMessageMu.Lock()
 	defer feishuMessageMu.Unlock()
+
+	// Cameras covering the same area share one card. The camera which fires later
+	// joins the message the first camera sent, which is edited in place: no second
+	// alert is posted, and nothing is recalled.
+	if merged, ok := feishuMergeStageOne(profile, profileID, event, stageOne); ok {
+		if state := feishuGetOrCreateState(event.Extra.ReviewID); state != nil {
+			state.SetStageOne(profileID, merged)
+		}
+		return merged, nil
+	}
+
+	card := feishuBuildAlertCard(title, stageText, imageKey)
 	messageID, err := feishuSendCardMessage(profile, card)
 	if err != nil {
 		if !feishuCardRejected(err) {
@@ -248,6 +258,18 @@ func feishuSendAlert(profile models.Feishu, event models.Event, snapshot io.Read
 		return stageOne, feishuSendPost(profile, title, paragraphs)
 	}
 	stageOne.MessageID = messageID
+	// The card is now the chat's first message for this event, so the send time is
+	// taken here rather than when the alert was assembled - later cameras pick the
+	// card to edit by it.
+	stageOne.SentAt = time.Now()
+	stageOne.UpdatedAt = stageOne.SentAt
+	// Record the card before the message lock is released, so the next camera in
+	// the same area finds it and edits it instead of posting its own alert.
+	if event.Extra.ReviewID != "" {
+		if state := feishuGetOrCreateState(event.Extra.ReviewID); state != nil {
+			state.SetStageOne(profileID, stageOne)
+		}
+	}
 	return stageOne, nil
 }
 

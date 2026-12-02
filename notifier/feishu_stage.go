@@ -44,12 +44,14 @@ func feishuStageOneMemberFromEvent(event models.Event, imageKey string) feishuSt
 
 func feishuStageOneFromAlert(title, text, imageKey string, event models.Event, chatID string) feishuStageOne {
 	member := feishuStageOneMemberFromEvent(event, imageKey)
+	now := time.Now()
 	info := feishuStageOne{
 		ChatID:    chatID,
 		Title:     title,
 		Text:      text,
 		Members:   []feishuStageOneMember{member},
-		UpdatedAt: time.Now(),
+		SentAt:    now,
+		UpdatedAt: now,
 	}
 	if imageKey != "" {
 		info.Images = []string{imageKey}
@@ -196,12 +198,36 @@ func feishuStageOneCandidates(profileID int, chatID string, event models.Event, 
 	return candidates
 }
 
-// feishuMergeStageOne edits the newest initial card with every camera in the same
-// area, then recalls the older cards. The newest card is the one which survives
-// and which the review-end notification edits later.
-func feishuMergeStageOne(profile models.Feishu, profileID int, event models.Event, info feishuStageOne) feishuStageOne {
-	if info.MessageID == "" || event.Extra.ReviewID == "" || profile.MergeWindow <= 0 {
-		return info
+// feishuStageOneOldest returns the card which was sent first. A merged alert keeps
+// editing that card, so the group's first message stays where the chat first saw it.
+func feishuStageOneOldest(infos []feishuStageOne) feishuStageOne {
+	oldest := infos[0]
+	for _, info := range infos[1:] {
+		if feishuStageOneSentBefore(info, oldest) {
+			oldest = info
+		}
+	}
+	return oldest
+}
+
+// feishuStageOneSentBefore reports whether a was posted before b. Records written
+// without a send time fall back to when they were last touched.
+func feishuStageOneSentBefore(a, b feishuStageOne) bool {
+	if a.SentAt.IsZero() || b.SentAt.IsZero() {
+		return a.UpdatedAt.Before(b.UpdatedAt)
+	}
+	return a.SentAt.Before(b.SentAt)
+}
+
+// feishuMergeStageOne folds another camera into the initial card, editing the card
+// which was sent first instead of posting a second alert. No card is recalled: the
+// group keeps one message, and the camera which fires later joins it.
+//
+// It reports whether the card was edited. When it was, the caller must not send an
+// alert of its own - the message is already there and has just been updated.
+func feishuMergeStageOne(profile models.Feishu, profileID int, event models.Event, info feishuStageOne) (feishuStageOne, bool) {
+	if event.Extra.ReviewID == "" || profile.MergeWindow <= 0 {
+		return info, false
 	}
 	window := time.Duration(profile.MergeWindow) * time.Second
 	keys := feishuZoneKeys(event.Camera, event.Zones)
@@ -209,22 +235,23 @@ func feishuMergeStageOne(profile models.Feishu, profileID int, event models.Even
 	feishuStageOneMu.Lock()
 	defer feishuStageOneMu.Unlock()
 
-	// A concurrent alert may already have merged this review into another card.
-	// Never overwrite that state with the older single-camera record.
+	// A concurrent alert may have merged this review already. Hand back the card
+	// recorded for it so that a retry does not post a duplicate message either.
 	if state := feishuGetState(event.Extra.ReviewID); state != nil {
 		if current, ok := state.StageOne(profileID); ok && current.MessageID != "" {
-			if current.MessageID != info.MessageID || current.UpdatedAt.After(info.UpdatedAt) {
-				return current
-			}
+			return current, true
 		}
 	}
 
 	candidates := feishuStageOneCandidates(profileID, profile.ChatID, event, keys, window)
 	if len(candidates) == 0 {
-		return info
+		return info, false
 	}
 
-	combined := cloneStageOne(info)
+	// The first card is the one which survives, so it is the merge target. Every
+	// camera which already alerted joins it, in case an earlier run left more than
+	// one card behind.
+	combined := cloneStageOne(feishuStageOneOldest(candidates))
 	seenMembers := make(map[string]bool)
 	seenImages := make(map[string]bool)
 	for _, member := range combined.Members {
@@ -233,28 +260,35 @@ func feishuMergeStageOne(profile models.Feishu, profileID int, event models.Even
 	for _, image := range combined.Images {
 		seenImages[image] = true
 	}
-	var olderCards []string
-	for _, candidate := range candidates {
-		for _, member := range candidate.Members {
-			key := member.ReviewID + "|" + member.Camera
-			if !seenMembers[key] {
-				seenMembers[key] = true
-				combined.Members = append(combined.Members, member)
-			}
-		}
-		for _, image := range candidate.Images {
-			if image != "" && !seenImages[image] {
-				seenImages[image] = true
-				combined.Images = append(combined.Images, image)
-			}
-		}
-		if candidate.MessageID != "" && candidate.MessageID != info.MessageID &&
-			!slices.Contains(olderCards, candidate.MessageID) {
-			olderCards = append(olderCards, candidate.MessageID)
+	addMember := func(member feishuStageOneMember) {
+		key := member.ReviewID + "|" + member.Camera
+		if !seenMembers[key] {
+			seenMembers[key] = true
+			combined.Members = append(combined.Members, member)
 		}
 	}
+	addImage := func(image string) {
+		if image != "" && !seenImages[image] {
+			seenImages[image] = true
+			combined.Images = append(combined.Images, image)
+		}
+	}
+	for _, candidate := range candidates {
+		for _, member := range candidate.Members {
+			addMember(member)
+		}
+		for _, image := range candidate.Images {
+			addImage(image)
+		}
+	}
+	for _, member := range info.Members {
+		addMember(member)
+	}
+	for _, image := range info.Images {
+		addImage(image)
+	}
 	if len(combined.Members) < 2 {
-		return info
+		return info, false
 	}
 
 	feishuSortStageOneMembers(combined.Members)
@@ -262,21 +296,13 @@ func feishuMergeStageOne(profile models.Feishu, profileID int, event models.Even
 	combined.Text = feishuStageOneText(combined.Members)
 	combined.UpdatedAt = time.Now()
 
-	if err := feishuPatchCard(profile, info.MessageID, feishuBuildMergedStageOneCard(combined)); err != nil {
+	if err := feishuPatchCard(profile, combined.MessageID, feishuBuildMergedStageOneCard(combined)); err != nil {
 		log.Warn().
 			Str("review_id", event.Extra.ReviewID).
+			Str("message_id", combined.MessageID).
 			Err(err).
-			Msg("Unable to merge the initial Feishu cards")
-		return info
-	}
-
-	for _, messageID := range olderCards {
-		if err := feishuRecallMessage(profile, messageID); err != nil {
-			log.Warn().
-				Str("message_id", messageID).
-				Err(err).
-				Msg("Unable to recall an older merged Feishu card")
-		}
+			Msg("Unable to update the first Feishu card for a merged alert")
+		return info, false
 	}
 
 	for _, member := range combined.Members {
@@ -290,11 +316,11 @@ func feishuMergeStageOne(profile models.Feishu, profileID int, event models.Even
 
 	log.Info().
 		Str("review_id", event.Extra.ReviewID).
+		Str("message_id", combined.MessageID).
 		Int("provider_id", profileID).
 		Int("cameras", len(combined.Members)).
-		Int("recalled", len(olderCards)).
-		Msg("Merged the initial Feishu cards")
-	return combined
+		Msg("Updated the first Feishu card for a merged alert")
+	return combined, true
 }
 
 func feishuStageOneInfos(reviews []models.Review, profileID int) []feishuStageOne {
@@ -312,18 +338,13 @@ func feishuStageOneInfos(reviews []models.Review, profileID int) []feishuStageOn
 }
 
 // feishuCombineStageOnes merges the initial-card records of every review in the
-// notification. The newest card is kept; the other card IDs are returned so they
-// can be recalled after the edit succeeds.
+// notification. The card sent first is kept, so the review-end edit lands on the
+// message the chat already has; any other card IDs are returned for recall.
 func feishuCombineStageOnes(infos []feishuStageOne) (feishuStageOne, []string) {
 	if len(infos) == 0 {
 		return feishuStageOne{}, nil
 	}
-	base := cloneStageOne(infos[0])
-	for _, info := range infos[1:] {
-		if info.UpdatedAt.After(base.UpdatedAt) {
-			base = cloneStageOne(info)
-		}
-	}
+	base := cloneStageOne(feishuStageOneOldest(infos))
 	seenMembers := make(map[string]bool)
 	seenImages := make(map[string]bool)
 	var members []feishuStageOneMember

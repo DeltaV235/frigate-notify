@@ -41,6 +41,9 @@ type feishuStageOne struct {
 	Text      string
 	Images    []string
 	Members   []feishuStageOneMember
+	// SentAt is when the card was first posted. Merging keeps editing the card which
+	// was sent first, so it must not move when the card is edited later.
+	SentAt    time.Time
 	UpdatedAt time.Time
 }
 

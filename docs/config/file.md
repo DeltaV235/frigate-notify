@@ -502,7 +502,7 @@ alerts:
     Event alerts and review-end media are sent as Feishu interactive cards (Card JSON 2.0). Event snapshots and review previews are embedded as card images. Review videos use the card video component, which requires Feishu client 7.56 or later; older clients drop the video while keeping the text and images. Cards containing video cannot be forwarded. Card JSON 2.0 itself requires Feishu client 7.20 or later.
 
 !!! note
-    Cameras covering the same area are merged at the initial-alert stage. The newest card is edited to include every camera, and the older cards are recalled. When the GenAI review ends, that same card is edited again with the duration, confidence, GenAI description, previews and videos; the GenAI title becomes the main card title and the merged detection title moves to the subtitle. No separate "event review" card is sent. When `potential_threat_level` is 1/2 or `other_concerns` is non-empty, the card title and colour are escalated and the edited card is urgently notified to every human member of the chat. Editing a card does not itself create a new notification.
+    Cameras covering the same area share one card. The first camera to alert posts it, and when another camera in the same area fires, that same card is edited to include the new camera; no second alert is posted and no card is recalled. When the GenAI review ends, that same card is edited again with the duration, confidence, GenAI description, previews and videos; the GenAI title becomes the main card title and the merged detection title moves to the subtitle. No separate "event review" card is sent. When `potential_threat_level` is 1/2 or `other_concerns` is non-empty, the card title and colour are escalated and the edited card is urgently notified to every human member of the chat. Editing a card does not itself create a new notification.
 
 !!! note
     `send_preview` and `send_clip` are sent after a review ends, which Frigate only reports over MQTT. Set `app.mode: reviews` and `frigate.mqtt.enabled: true` to use them.
@@ -562,7 +562,7 @@ alerts:
     - Some clients play an animated image only once regardless of the loop count recorded in the file. Feishu currently does this, so raising this value only increases upload size without changing what is shown.
 - **merge_window** (Optional - Default: `15`)
     - Env: `FN_ALERTS__FEISHU__MERGE_WINDOW`
-    - Seconds within which alerts from cameras covering the same area are merged; the newest initial card is edited and the older cards are recalled
+    - Seconds within which alerts from cameras covering the same area are merged into the card the first camera sent; a later camera edits that card instead of posting its own
     - Also used at review end to wait for other cameras covering the same area, so their media can be sent as one notification instead of one per camera
     - Two reviews are treated as the same event when their time windows overlap **and** they share a zone name. Zone names are read from your Frigate config's `friendly_name`, falling back to the zone's ID.
     - Only cameras which alerted for the same event are merged. Other angles are attached through `extra_cameras` instead.
